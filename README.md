@@ -42,7 +42,7 @@ Where suitable synchronized bid and ask fields exist, the target will be their m
 
 ```bash
 # Use an appropriate Python environment first.
-pip install pandas py7zr
+pip install -r requirements.txt
 python build_csvs.py raw_zips data/processed
 ```
 
