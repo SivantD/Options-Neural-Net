@@ -42,7 +42,7 @@ def price_american(
     valuation_date: date,   # quote date
     expiry_date: date,
     vol: float,             # annualized volatility (decimal, e.g. 0.45)
-    rate: float,            # continuously compounded risk-free rate
+    rate: float,            # risk-free rate
     div_yield: float,       # continuous dividend yield
     option_type: str,       # "call" or "put"
     steps: int = 500,       # number of tree steps
