@@ -90,3 +90,4 @@ WHERE p_bid > 0 AND p_ask >= p_bid
 df = con.sql("SELECT * FROM quotes").df()                # pull the filtered records into pandas
 print(df.shape)
 print(df.head())
+
