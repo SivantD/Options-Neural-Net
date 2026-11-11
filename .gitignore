@@ -3,4 +3,4 @@ eod_data/
 parquet/
 .venv/
 data/
-
+results/
