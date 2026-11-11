@@ -2,6 +2,8 @@
 ### This .py file is for the binomial tree model and any other helper functions
 
 import QuantLib as ql
+import numpy as np
+import pandas as pd
 from datetime import date
 
 ## -- Binomial Tree Options Pricing ----------------------------
@@ -67,4 +69,38 @@ def price_american(spot: float, strike: float, valuation_date: date, expiry_date
     
     return american_option.NPV()
 
+
+## -- Chunk pricer (used by the parallel workers) --------------------------
+
+def price_chunk(chunk: pd.DataFrame, steps: int = 500) -> np.ndarray:
+    """
+    Prices every option in a chunk of the options table with price_american.
+
+    Runs inside a worker process. Each process has its own copy of QuantLib's
+    global evaluationDate, so prices from different processes never interfere.
+
+    Args:
+        chunk (pd.DataFrame): rows with columns underlying_last, strike, quote_date,
+                              expire_date, rate, vol_60d, option_type
+                              (and optionally div_yield).
+        steps (int, optional): depth of binomial tree. Defaults to 500.
+
+    Returns:
+        np.ndarray: model prices in the same order as the chunk's rows. A row that
+        QuantLib fails to price gets NaN instead of stopping the whole run.
+    """
+    quote_dates = chunk["quote_date"].dt.date        # pandas Timestamp -> datetime.date
+    expire_dates = chunk["expire_date"].dt.date
+    div_yields = chunk["div_yield"] if "div_yield" in chunk else np.zeros(len(chunk))
+
+    prices = np.empty(len(chunk))
+    for i, (s, k, d0, d1, r, v, q, t) in enumerate(zip(
+            chunk["underlying_last"], chunk["strike"], quote_dates, expire_dates,
+            chunk["rate"], chunk["vol_60d"], div_yields, chunk["option_type"])):
+        try:
+            prices[i] = price_american(spot=s, strike=k, valuation_date=d0, expiry_date=d1,
+                                       rate=r, vol=v, div_yield=q, steps=steps, option_type=t)
+        except Exception:
+            prices[i] = np.nan
+    return prices
 
