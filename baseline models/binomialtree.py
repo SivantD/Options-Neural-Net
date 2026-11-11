@@ -31,9 +31,14 @@ def price_american(spot: float, strike: float, valuation_date: date, expiry_date
     Raises:
         ValueError: if option_type is not 'put' or 'call'.
     """
+    # Validation error for the option type
     if option_type not in ('call', 'put'):
         raise ValueError(f"option_type must be 'call' or 'put', got {option_type!r}")
-
+    
+    # When expiry date <= valuation date => option cost is its intrinsic value
+    if expiry_date <= valuation_date:
+        return max(spot - strike, 0.0) if option_type == 'call' else max(strike - spot, 0.0)
+    
     today = ql.Date.from_date(valuation_date)
     ql.Settings.instance().evaluationDate = today
     maturity_date = ql.Date.from_date(expiry_date)
