@@ -2,3 +2,4 @@ eod_data/
 .DS_Store
 parquet/
 .venv/
+data/

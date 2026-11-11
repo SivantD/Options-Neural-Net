@@ -11,3 +11,6 @@ duckdb>=1.0
 
 # Baseline models: American option pricing (binomial tree) in baseline models/binomialtree.py
 QuantLib>=1.30
+
+# Download stock price data (e.g. underlying history for historical volatility)
+yfinance>=0.2
