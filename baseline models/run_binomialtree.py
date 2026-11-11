@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 from binomialtree import price_american
 import duckdb
+from rates import add_rate_column
 
 OUT = Path(__file__).resolve().parent/"results"
 if not os.path.exists(OUT):
@@ -93,10 +94,10 @@ df = con.sql("SELECT * FROM quotes").df()                # pull the filtered rec
 
 ## -- add volatility to options data ----------------------------------
 df_vol = pd.read_csv(
-      ROOT / "data" / "TSLA_vol.csv",      # path from project root, works from any folder
-      usecols=["Date", "vol_60d"],         # only the columns we need
-      parse_dates=["Date"],                # text -> datetime, so it matches quote_date
-  ).rename(columns={"Date": "quote_date"}) # same name as in df
+    ROOT / "data" / "TSLA_vol.csv",      # path from project root, works from any folder
+    usecols=["Date", "vol_60d"],         # only the columns we need
+    parse_dates=["Date"],                # text -> datetime, so it matches quote_date
+).rename(columns={"Date": "quote_date"}) # same name as in df
 
 # # CHECKS (COMMENT OUT WHEN NEEDED)
 # print(df_vol.shape)
@@ -110,4 +111,15 @@ df = df.dropna(subset=["vol_60d"])
 # print(df.shape) # should be (rows, 11) now
 # print(df.head()) # should have vol_60d
 
+## -- add risk free rates to options data ---------------------------
+rates = pd.read_csv(
+    ROOT / "data" / "fed_rates.csv",
+    parse_dates=["observation_date"],
+    index_col="observation_date"
+)
+df = add_rate_column(df=df, rates=rates)
 
+# # CHECKS 2 (COMMENT OUT WHEN NEEDED)
+# print(df.shape) # should be (rows, 12) now
+# print(df.head()) # should have rates
+# print(df.isna().sum())
