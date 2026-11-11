@@ -32,4 +32,5 @@ def price_american(spot: float, strike: float, valuation_date: date, expiry_date
     """
     if option_type not in ('call', 'put'):
         raise ValueError(f"option_type must be 'call' or 'put', got {option_type!r}")
+
     

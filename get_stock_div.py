@@ -36,7 +36,7 @@ def fred(series_id: str) -> pd.Series:
     s = pd.read_csv(url, index_col=0, parse_dates=True).iloc[:, 0]
     return pd.to_numeric(s, errors="coerce")   # FRED uses "." for missing days
 
-rates = pd.concat({k: fred(k) for k in ["DGS1MO", "DGS3MO", "DGS6MO", "DGS1"]}, axis=1, sort=True)
+rates = pd.concat({k: fred(k) for k in ["DGS1MO", "DGS3MO", "DGS6MO", "DGS1", "DGS2", "DGS3"]}, axis=1, sort=True)
 rates = rates.ffill()          # weekends/holidays -> last available value
 rate_cc = np.log(1 + rates / 100) ["2016-01-01":"2023-12-31"]  # percent -> continuous
 
