@@ -6,3 +6,4 @@ data/
 results/
 __pycache__/
 *.pyc
+baseline models/results/
