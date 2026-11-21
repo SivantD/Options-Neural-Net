@@ -1,5 +1,10 @@
 eod_data/
 .DS_Store
 parquet/
-
+.venv/
+data/
+__pycache__/
+*.pyc
+baseline models/results/
 *.ddb
+*.ddb.wal
