@@ -21,6 +21,7 @@ HOLIDAY_DATES = [
 ]
 
 TOL = 1e-6
+ATM_WINDOW = 5.0   # keep strikes within +- $5 of the ATM strike
 
 ## -----------------------------------------------------------------------
 con = duckdb.connect()
@@ -60,7 +61,7 @@ df = con.sql("""
     SELECT * FROM options_long
     WHERE CAST(quote_date AS DATE) NOT IN (SELECT holiday_date FROM holidays)  -- trading-calendar filter
       AND bid IS NOT NULL AND ask IS NOT NULL
-      AND bid > 0 AND ask >= bid AND dte > 0 AND dte <= 180
+      AND bid > 0 AND ask >= bid AND dte >= 7 AND dte <= 180
 """).df()
 
 print(f'df shape till maturity filtering = {df.shape}')
@@ -89,7 +90,31 @@ df['relative_spread'] = (df['ask'] - df['bid']) / df['mid']         # relative s
 df = df[df['relative_spread'] <= 0.5]
 
 # IV filter
-df = df[~df['iv'].isna() & df['iv'] > 0]
+df = df[df['iv'].notna() & (df['iv'] > 0)]   # parentheses needed: & binds tighter than >
 
 print(f'df shape after liquidity filter = {df.shape}')
 print(f'iv nans = {df['iv'].isna().sum()}')
+
+## -- 7. ATM strike window (last filter) ---------------------------------
+# The ATM strike is picked from ALL listed strikes for each (quote_date, expire_date),
+# not only the ones that survived the filters above, so a bad quote can't shift the ATM.
+# Calls and puts share the same ATM strike.
+listed = con.sql("""
+    SELECT DISTINCT quote_date, expire_date, strike, underlying_last
+    FROM options
+""").df()
+listed['dist'] = (listed['strike'] - listed['underlying_last']).abs()
+
+# Closest strike per expiry; on an exact tie the lower strike wins (sort by dist, then strike)
+atm = (listed.sort_values(['quote_date', 'expire_date', 'dist', 'strike'])
+             .drop_duplicates(['quote_date', 'expire_date'])
+             [['quote_date', 'expire_date', 'strike']]
+             .rename(columns={'strike': 'atm_strike'}))
+
+df = df.merge(atm, on=['quote_date', 'expire_date'], how='left')
+df = df[(df['strike'] - df['atm_strike']).abs() <= ATM_WINDOW + TOL]
+
+print(f'df shape after ATM window = {df.shape}')
+
+print(df.head())
+print(df.tail())
