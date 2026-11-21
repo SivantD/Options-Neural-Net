@@ -21,7 +21,8 @@ HOLIDAY_DATES = [
 ]
 
 TOL = 1e-6
-ATM_WINDOW = 5.0   # keep strikes within +- $5 of the ATM strike
+ATM_WINDOW = 0.025 # keep strikes within +- 2.5% of the underlying price around the ATM strike
+ATM_MAX_GAP = 0.05 # drop expiries whose ATM strike is > 5% away from the underlying
 
 ## -----------------------------------------------------------------------
 con = duckdb.connect()
@@ -87,7 +88,7 @@ print(f'df shape after no-arbitrage pricing = {df.shape}')
 ## -- 6. Liquidity and Data Quality filters ------------------------------
 # Relative spread filters
 df['relative_spread'] = (df['ask'] - df['bid']) / df['mid']         # relative spread for each option
-df = df[df['relative_spread'] <= 0.5]
+df = df[df['relative_spread'] <= 0.2]
 
 # IV filter
 df = df[df['iv'].notna() & (df['iv'] > 0)]   # parentheses needed: & binds tighter than >
@@ -112,9 +113,16 @@ atm = (listed.sort_values(['quote_date', 'expire_date', 'dist', 'strike'])
              .rename(columns={'strike': 'atm_strike'}))
 
 df = df.merge(atm, on=['quote_date', 'expire_date'], how='left')
-df = df[(df['strike'] - df['atm_strike']).abs() <= ATM_WINDOW + TOL]
+
+# Guard: some expiries have no strike near the money, so their "ATM" isn't at the money.
+# These are adjusted SolarCity contracts (2016-18, ATM > 50% from S) and newly listed
+# expiries during big price moves (2020-21, ATM 5-14% from S).
+atm_gap = (df['atm_strike'] - df['underlying_last']).abs() / df['underlying_last']
+df = df[atm_gap <= ATM_MAX_GAP]
+
+# Window: |K - ATM| <= 2.5% of S (a % window, since prices span ~$100-$2,240 across the splits)
+df = df[(df['strike'] - df['atm_strike']).abs() <= ATM_WINDOW * df['underlying_last'] + TOL]
 
 print(f'df shape after ATM window = {df.shape}')
 
-print(df.head())
-print(df.tail())
+print(df.describe())

@@ -2,7 +2,7 @@
 
 This folder turns the raw end-of-day option parquet files into a cleaned dataset that the pricing models can use. The output is a pandas DataFrame with one row per contract (call or put) per quote date.
 
-**Status:** in progress. The reshape step, the trading-calendar filter, the quote sanity checks and the maturity filter are implemented in `data_cleaning.py`. The price bounds, liquidity filters and the ATM strike window are planned.
+**Status:** all seven pipeline steps are implemented in `data_cleaning.py`, including the ±2.5% ATM window (`ATM_WINDOW = 0.025`). Still to do: a duplicate-row assertion on the output, saving the output to disk, and the open decisions listed at the end.
 
 ## Input
 
@@ -22,11 +22,21 @@ DuckDB reads these columns:
 
 ## Pipeline
 
-All steps run in DuckDB. The result is converted to pandas only at the end.
+Steps 1–4 run in DuckDB, which reads the parquet files and returns a pandas DataFrame. Steps 5–7 run in pandas.
 
-### 1. Reshape calls and puts (implemented)
+Row counts for TSLA after each stage:
 
-The `options_long` view splits each raw row into two rows:
+| After step | Rows |
+|---|---|
+| 1. Reshape | 7,813,554 |
+| 2–4. Calendar, quote and maturity filters | 4,183,832 |
+| 5. Price bounds | 3,902,672 |
+| 6. Liquidity and data quality | 3,534,598 |
+| 7. ATM strike window (±2.5%) | **196,150** |
+
+### 1. Reshape calls and puts
+
+The `options_long` DuckDB view splits each raw row into two rows:
 
 | Column | Values |
 |---|---|
@@ -36,11 +46,11 @@ The `options_long` view splits each raw row into two rows:
 
 This doubles the row count (for TSLA, 3,906,777 → 7,813,554).
 
-### 2. Trading-calendar filter (implemented)
+### 2. Trading-calendar filter
 
 Drop quote dates when the market was closed. There are no weekend dates, but TSLA has rows on **10 NYSE closure days**: the National Day of Mourning for George H.W. Bush (2018-12-05) and nine 2022 holidays. These look like vendor snapshots rather than real trading days.
 
-The dates are hard-coded in `HOLIDAY_DATES` at the top of `data_cleaning.py`, loaded into a DuckDB `holidays` table, and excluded with `quote_date NOT IN holidays`. The list was checked against the full NYSE calendar from `pandas_market_calendars` for 2016–2023, and it matches the data's non-trading dates exactly. Before adding another ticker, recheck the list, because other archives may have different stray dates. Removing these dates drops 28,318 rows after the quote and DTE filters.
+The dates are hard-coded in `HOLIDAY_DATES` at the top of `data_cleaning.py`, loaded into a DuckDB `holidays` table, and excluded with `quote_date NOT IN holidays`. The list was checked against the full NYSE calendar from `pandas_market_calendars` for 2016–2023, and it matches the data's non-trading dates exactly. Before adding another ticker, recheck the list, because other archives may have different stray dates.
 
 Nine NYSE trading days are missing from the TSLA data (for example 2016-04-18 and 2020-11-27). This does not affect the filter, but those dates have no rows.
 
@@ -50,18 +60,18 @@ Half-days (day after Thanksgiving, Christmas Eve, July 3) were real trading sess
 
 Keep rows where the bid and ask are usable:
 
-- `bid` and `ask` are not NULL *(implemented)*
-- `bid > 0`, which drops no-bid quotes *(implemented)*
-- `ask >= bid`, which drops crossed quotes *(implemented)*
+- `bid` and `ask` are not NULL
+- `bid > 0`, which drops no-bid quotes
+- `ask >= bid`, which drops crossed quotes
 
-The target price will be the midpoint, `mid = (bid + ask) / 2`.
+The target price is the midpoint, `mid = (bid + ask) / 2`.
 
-### 4. Maturity filter (implemented)
+### 4. Maturity filter
 
-- `dte > 0`, which drops options on their expiration day
+- `dte >= 7`, which drops options in their last week before expiry
 - `dte <= 180`, which caps maturity at about 6 months (assuming 30 days per month)
 
-### 5. No-arbitrage price bounds (planned)
+### 5. No-arbitrage price bounds
 
 With `S = underlying_last` and `K = strike`, intrinsic value is `max(S - K, 0)` for a call and `max(K - S, 0)` for a put. Both bounds are applied to `mid`, the target price:
 
@@ -76,51 +86,111 @@ With `S = underlying_last` and `K = strike`, intrinsic value is `max(S - K, 0)` 
 
 **Why `mid` and not `bid` or `ask`.** Strictly, the lower-bound arbitrage happens at the ask (buying) and the upper-bound arbitrage at the bid (selling). The filter uses `mid` because it is the training target. An American pricer can only output prices between these bounds, so a target outside them gives an error that no model can fix. Since `bid <= mid <= ask`, the mid rule also covers both strict arbitrage checks. A bid rule would be too strict: a bid below intrinsic value is normal, because a market maker buying at that bid only profits by exercising, which has costs.
 
-Rows below intrinsic value (after the calendar, quote and DTE filters):
+**Implementation.** `intrinsic` and `upper_bound` are computed for every row with `np.where` on `option_type`, so calls and puts are handled in one vectorized step. The filter is `mid.between(intrinsic - TOL, upper_bound + TOL)` with `TOL = 1e-6`. The tolerance is needed because `S - K` is computed in floating point. For example, `212.37 - 210` gives `2.3700000000000045`, which would wrongly drop a mid of exactly `2.37`. Without it, 947 rows at exactly intrinsic value were dropped.
+
+Rows below intrinsic value, measured before the ATM window with the earlier `dte > 0` cutoff:
 
 | Strikes | `ask` | `mid` | `bid` |
 |---|---|---|---|
 | Near ATM (within $7.50 of `S`) | 0.00% | 0.01% | 0.09% |
 | All other strikes | 0.57% | 8.09% | 25.11% |
 
-The violations are mostly deep in-the-money contracts, where the underlying price and the option quotes were not taken at the same moment. The upper bounds are far from real near-the-money prices and only catch broken quotes (about 0.04% of calls across all strikes fail even `ask <= S`). After the ATM window, these filters remove very little and serve as safety checks.
+The violations are mostly deep in-the-money contracts, where the underlying price and the option quotes were not taken at the same moment. The upper bounds are far from real near-the-money prices and only catch broken quotes, such as $1-strike calls with a mid above the stock price. After the ATM window, these filters remove very little and serve as safety checks.
 
-### 6. Liquidity and data-quality filters (planned)
+`mid`, `intrinsic` and `upper_bound` stay in the output as columns.
 
-- **Relative spread:** `(ask - bid) / mid <= 0.5`. This removes about 8% of rows across all strikes, and fewer near the money.
-- **Implied volatility:** `iv IS NOT NULL AND iv > 0`, if IV is used as a model input. About 8.7% of rows fail this across all strikes, and none near the money.
+### 6. Liquidity and data-quality filters
+
+- **Relative spread:** `relative_spread = (ask - bid) / mid`, keep `<= 0.5`.
+- **Implied volatility:** keep `iv` not NULL and `iv > 0`.
+
+**Why relative spread.** The true price lies somewhere between the bid and the ask, so the wider the spread, the noisier `mid` is as a training target. The spread is divided by `mid` because spreads grow with price: a $0.50 spread is tight on a $50 option and useless on a $0.60 option. A cutoff of 0.5 means the bid is 60% of the ask, so the price is only known to within ±25% of the mid. That is a loose cutoff that only removes very bad quotes.
+
+Relative spread, measured before the ATM window with the earlier `dte > 0` cutoff:
+
+| Strikes | Median | 90th percentile | % > 0.5 | % > 0.2 |
+|---|---|---|---|---|
+| Near ATM (within $7.50 of `S`) | 2.6% | 7.8% | 0.04% | 0.70% |
+| All other strikes | 3.2% | 43.9% | 9.14% | 16.65% |
+
+Near the money, TSLA quotes are tight, so this filter mainly acts as a safety check. `relative_spread` is kept as a column for weighting training rows or for judging model errors against the spread.
 
 **Volume is not used as a hard filter.** About 14% of near-the-money rows have zero or NULL volume. The target is the bid/ask midpoint, which is still a live market quote on days with no trades. Only `last` goes stale. Requiring `volume > 0` would drop that 14% and tilt the sample toward busier days, so `volume` is kept as a feature column instead. Add `volume > 0` if the project ends up using `last`.
 
-### 7. At-the-money strike window (planned)
+### 7. At-the-money strike window (last filter)
 
 For each `quote_date` and `expire_date`:
 
 1. Find the **ATM strike**, the listed strike closest to `underlying_last`.
-2. Keep every listed strike within **±$5 of the ATM strike**, inclusive: `ATM - 5 <= strike <= ATM + 5`.
+2. Drop the expiry if its ATM strike is more than **5% away from `underlying_last`** (`ATM_MAX_GAP = 0.05`).
+3. Keep every strike within **±2.5% of `underlying_last`** of the ATM strike, inclusive: `|strike - ATM| <= 0.025 * underlying_last` (with the same `TOL`). Because the window is centred on the ATM strike rather than on `S`, moneyness `K / S` can extend a little beyond 0.975–1.025. In the TSLA output, 94.8% of rows have `K / S` between 0.975 and 1.025, and all but 30 rows are between 0.95 and 1.05 (overall range 0.928–1.070).
 
 Examples:
 
-| `underlying_last` | Listed strikes nearby | ATM | Kept strikes |
-|---|---|---|---|
-| 212 | 205, 210, 215, 220 | 210 | 205, 210, 215 |
-| 212 | 207.5, 210, 212.5, 215, 217.5 | 212.5 | 207.5, 210, 212.5, 215, 217.5 |
+| `underlying_last` | Window (±2.5% of S) | Listed strikes nearby | ATM | Kept strikes |
+|---|---|---|---|---|
+| 212 | ±$5.30 | 205, 210, 215, 220 | 210 | 205, 210, 215 |
+| 212 | ±$5.30 | 207.5, 210, 212.5, 215, 217.5 | 212.5 | 207.5, 210, 212.5, 215, 217.5 |
+| 800 | ±$20 | 780, 790, 800, 810, 820, 830 | 800 | 780, 790, 800, 810, 820 |
+| 2,000 | ±$50 | 1,950, 1,975, 2,000, 2,025, 2,050 | 2,000 | 1,950 to 2,050 |
 
-On a $5 strike grid this gives 3 strikes per expiry. Where strikes are listed more finely, for example every $2.50 or $1, more strikes fall inside the ±$5 range and all of them are kept. Near-the-money TSLA strikes are frequently off the $5 grid (about 15–37% of them, depending on the year).
+**Why a percentage window and why 2.5%.** The data is not split-adjusted, and TSLA traded anywhere from about $100 to $2,240. A fixed ±$5 window was ±0.2% of the stock price at $2,240 and ±5% at $100, so "near the money" meant very different things over time. A percentage window selects the same moneyness range throughout.
 
-This window is the **last** filter and runs after all the filters above. If a strike in the range isn't listed or was removed by an earlier filter, the expiry keeps whatever strikes remain in the range.
+The width has to be at least the gap between strikes, or most expiries keep only the ATM strike. Near-the-money TSLA strike spacing as a percentage of the stock price:
+
+| Era | Median spacing | 90th percentile |
+|---|---|---|
+| Before the 2020 split | 0.88% | 1.84% |
+| 2020–2022 | 0.62% | 1.53% |
+| After the 2022 split | 1.34% | 2.72% |
+
+Share of expiries for each window width (after steps 1–6):
+
+| Window | Rows | Median strikes | Only 1 strike | ≥3 strikes: pre-2020 | 2020–22 | post-2022 |
+|---|---|---|---|---|---|---|
+| $5 (previous) | 135,022 | 3 | 12.9% | 91% | 66% | 98% |
+| 2.0% | 153,172 | 3 | 17.9% | 84% | 88% | 59% |
+| **2.5% (chosen)** | **196,150** | **5** | **8.0%** | **94%** | **94%** | **80%** |
+| 3.0% | 234,534 | 5 | 3.3% | 97% | 97% | 93% |
+
+2.5% keeps strikes close to the money while giving at least 80% of expiries in every era 3 or more strikes. 2% leaves 37% of post-2022 expiries with a single strike. 3% gives the most even coverage but keeps a median of 9 strikes per expiry in 2020–22, when strikes were finely spaced.
+
+**How the ATM strike is chosen.**
+- It is picked from **all listed strikes** in the raw data, not only the rows that passed steps 2–6, so a bad quote can't shift the ATM.
+- Calls and puts share the same ATM strike, which keeps them aligned for put–call parity checks.
+- On an exact tie, the lower strike wins.
+
+**Why the 5% guard.** Some expiries have no listed strike near the money, so the closest strike isn't really at the money:
+- **Adjusted SolarCity contracts** (2016–2018, 113 expiries, 410 rows). After the Nov 2016 SolarCity merger, its options were converted to deliver about 11 TSLA shares instead of 100, so their strikes ($11–$46) and prices aren't comparable to normal TSLA options. Their "ATM" is more than 50% from the stock price.
+- **Newly listed expiries during large price moves** (mostly 2020–2021, 17 expiries, 64 rows). These are real TSLA contracts whose strikes were set before a large price move, so their ATM is 5–14% from the stock price.
+
+The guard removes both groups (130 expiries, 474 rows). Every kept ATM is within 4.9% of the stock price.
+
+**Strikes per expiry.** The number of strikes depends on how finely they are listed. If a strike in the range isn't listed or was removed by an earlier filter, the expiry keeps whatever remains. With the 2.5% window, the median TSLA expiry keeps 5 strikes, the 90th percentile 9, and 8.0% of expiries keep only 1. The maximum is 21, on late-2022 expiries with the 0.33-wide strikes created by the split adjustment.
 
 ## Output
 
-A pandas DataFrame with the `options_long` columns, after all of the filters above.
+A pandas DataFrame of 196,150 TSLA rows across 18,994 expiries (with the 2.5% window), with the `options_long` columns plus `mid`, `intrinsic`, `upper_bound`, `relative_spread` and `atm_strike`.
 
 ### Checks on the output
 
-- No duplicate `(quote_date, expire_date, strike, option_type)` rows. None were found in TSLA, but the raw archives overlap for some tickers, so the script should assert this.
+- *(to do)* Assert that there are no duplicate `(quote_date, expire_date, strike, option_type)` rows. None were found in TSLA, but the raw archives overlap for some tickers.
 
-### Known data issue: TSLA stock split
+### Known data issue: TSLA stock splits
 
-TSLA had a 3-for-1 stock split on **2022-08-25**, and strikes and `underlying_last` drop by about two-thirds on that date. This is not filtered out, but the ±$5 ATM window is a fixed dollar width. Before the split it covers a much smaller share of the stock price than after it. A window measured as a percentage of the underlying would be steadier across the split.
+The data is **not split-adjusted**. TSLA split twice in this period:
+
+| Date | Split | `underlying_last` |
+|---|---|---|
+| **2020-08-31** | 5-for-1 | 2,213.40 → 498.41 |
+| **2022-08-25** | 3-for-1 | about 900 → about 300 |
+
+Before the 2020 split TSLA traded above $2,000, which is why strikes such as $2,250 appear in the output. The highest `underlying_last` is 2,239.76 on 2020-08-27.
+
+Consequences:
+- **Prices are not comparable across the splits.** Strikes, `mid` and `underlying_last` jump by 5× in 2020 and 3× in 2022. Models should use scale-free inputs and targets, such as moneyness `K / S` and `mid / S`.
+- **The ATM window is a percentage of the stock price** for this reason. A fixed dollar window would cover ±0.2% of the stock price at $2,240 and ±5% at $100.
+- **Split-adjusted strikes are valid.** After the 2022 split, existing contracts had their strikes divided by 3, which creates strikes such as 233.33. These are ordinary contracts and are kept.
 
 ## Running
 
@@ -133,9 +203,6 @@ python data_cleaning/data_cleaning.py
 
 ## Open decisions
 
-- Whether calls and puts share one ATM strike (proposed) or get separate windows. Sharing one keeps call and put rows aligned for put–call parity checks.
-- Whether the ATM strike is picked from all listed strikes or only from strikes that pass the quote filters (proposed: all listed strikes, so a bad quote doesn't move the ATM).
-- How to break ties when the underlying is exactly halfway between two strikes.
-- The relative-spread cutoff (0.5 proposed).
-- Whether to require `volume > 0` (proposed: no, keep volume as a feature).
-- Whether to keep the ±$5 ATM window in dollars or switch to a percentage of the underlying because of the 2022 split.
+- Whether to require a minimum number of strikes per expiry (8.0% of expiries keep only one with the 2.5% window).
+- The relative-spread cutoff (0.5 now; 0.2 would remove 0.7% of near-the-money rows).
+- Whether to require `volume > 0` (current choice: no, keep volume as a feature).
