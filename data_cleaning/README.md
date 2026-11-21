@@ -2,7 +2,7 @@
 
 This folder turns the raw end-of-day option parquet files into a cleaned dataset that the pricing models can use. The output is a pandas DataFrame with one row per contract (call or put) per quote date.
 
-**Status:** all seven pipeline steps are implemented in `clean_options()` in `data_cleaning.py`. Still to do: a duplicate-row assertion on the output, saving the output to disk, and the open decisions listed at the end.
+**Status:** all seven pipeline steps are implemented in `clean_options()` in `data_cleaning.py`. The output is checked for duplicate contracts and can be saved to `data/cleaned/`. Still to do: the open decisions listed at the end.
 
 ## Input
 
@@ -196,7 +196,20 @@ The guard removes both groups (130 expiries and 474 rows, measured with the earl
 
 ### Checks on the output
 
-- *(to do)* Assert that there are no duplicate `(quote_date, expire_date, strike, option_type)` rows. None were found in TSLA, but the raw archives overlap for some tickers.
+- **No duplicate contracts.** At the end of `clean_options()`, `check_no_duplicates()` raises a `ValueError` if any `(ticker, quote_date, expire_date, strike, option_type)` appears more than once, and shows examples. The raw archives overlap for some tickers (for example annual and quarterly files for the same period), so this guards against the same quote being counted twice. TSLA passes with no duplicates.
+
+### Saving the output
+
+`save_clean_data(df, ticker)` writes the cleaned DataFrame to `data/cleaned/<ticker>_clean.parquet` (for TSLA, `data/cleaned/tsla_clean.parquet`, about 195k rows) and returns the path. The folder is created if needed. `data/` is in `.gitignore`, so the file is never committed. Rerun the pipeline to regenerate it.
+
+Parquet keeps the column types, including dates. To load it without rerunning the cleaning:
+
+```python
+import pandas as pd
+clean_df = pd.read_parquet("data/cleaned/tsla_clean.parquet")
+```
+
+Both `python -m data_cleaning.data_cleaning` and `python binominal.py` save the file on every run.
 
 ### Known data issue: TSLA stock splits
 
@@ -223,17 +236,18 @@ source .venv/bin/activate
 python -m data_cleaning.data_cleaning
 ```
 
-This calls `save_parq()`, then `read_db("tsla")`, then `clean_options()`, and prints the shape after each step and a summary of the output. `python data_cleaning/data_cleaning.py` does not work, because Python then can't find `build_database`.
+This calls `save_parq()`, then `read_db("tsla")`, then `clean_options()`, saves the result with `save_clean_data()`, and prints the shape after each step and a summary of the output. `python data_cleaning/data_cleaning.py` does not work, because Python then can't find `build_database`.
 
 From another script, for example `binominal.py`:
 
 ```python
 from build_database.read_raw import save_parq, read_db
-from data_cleaning.data_cleaning import clean_options
+from data_cleaning.data_cleaning import clean_options, save_clean_data
 
 save_parq()
 tsla_df = read_db("tsla")
 clean_df = clean_options(tsla_df)
+save_clean_data(clean_df, "tsla")   # optional
 ```
 
 ## Open decisions

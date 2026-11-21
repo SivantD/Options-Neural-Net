@@ -9,6 +9,9 @@
 ###     save_parq()
 ###     tsla_df = read_db("tsla")
 ###     clean_df = clean_options(tsla_df)
+###     save_clean_data(clean_df, "tsla")   # -> data/cleaned/tsla_clean.parquet
+
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -32,6 +35,12 @@ MIN_DTE, MAX_DTE = 7, 180   # maturity window in days
 MAX_REL_SPREAD = 0.2        # max (ask - bid) / mid
 ATM_WINDOW = 0.025          # keep strikes within +- 2.5% of the underlying price around the ATM strike
 ATM_MAX_GAP = 0.05          # drop expiries whose ATM strike is > 5% away from the underlying
+
+# Cleaned output goes to <repo>/data/cleaned/ (data/ is git-ignored)
+CLEAN_DIR = Path(__file__).resolve().parents[1] / 'data' / 'cleaned'
+
+# One row per contract per quote date in the output
+UNIQUE_KEY = ['quote_date', 'expire_date', 'strike', 'option_type']
 
 # Columns shared by the call and put of the same (quote_date, expire_date, strike)
 SHARED_COLS = ['ticker', 'quote_date', 'underlying_last', 'expire_date', 'dte', 'strike']
@@ -130,7 +139,35 @@ def clean_options(raw_df, verbose=True):
     df = df[(df['strike'] - df['atm_strike']).abs() <= ATM_WINDOW * df['underlying_last'] + TOL]
     log('7. ATM window', df)
 
-    return df.reset_index(drop=True)
+    df = df.reset_index(drop=True)
+    check_no_duplicates(df)
+    return df
+
+
+## -- Output checks and saving ----------------------------------------------
+def check_no_duplicates(df):
+    """Raise if any contract appears more than once on the same quote date.
+
+    The raw archives can overlap (e.g. annual and quarterly files for the same period),
+    which would put the same (quote_date, expire_date, strike, option_type) in twice.
+    """
+    key = (['ticker'] if 'ticker' in df.columns else []) + UNIQUE_KEY
+    dup = df.duplicated(key, keep=False)
+    if dup.any():
+        raise ValueError(
+            f'{dup.sum()} rows share a {key} with another row. Examples:\n'
+            f'{df.loc[dup, key].head(10).to_string()}'
+        )
+
+
+def save_clean_data(df, ticker, out_dir=CLEAN_DIR):
+    """Save the cleaned DataFrame as parquet: <out_dir>/<ticker>_clean.parquet. Returns the path."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f'{ticker.lower()}_clean.parquet'
+    df.to_parquet(path, index=False)
+    print(f'Saved {len(df):,} rows to {path}')
+    return path
 
 
 def main():
@@ -139,6 +176,7 @@ def main():
     save_parq()
     tsla_df = read_db("tsla")
     clean_df = clean_options(tsla_df)
+    save_clean_data(clean_df, "tsla")
     print(clean_df.describe())
     return clean_df
 
