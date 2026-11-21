@@ -56,6 +56,85 @@ The cleaned DataFrame from `clean_options()`, or the saved copy at `data/cleaned
 
 `data/` is in `.gitignore`, so these files exist only on the machine that created them. Before relying on them, agree with the team on how they are generated, or add the script that builds them.
 
+## Candidate features
+
+Further features that could be built. This list is for **creating** possible features. Choosing which ones the models use is a separate task.
+
+Leakage column: **safe** = uses only `S`, `K`, dates or past data. **care** = see the note in the row and the leakage rules below.
+
+### 1. Contract and time (from the cleaned data only)
+
+| Feature | Definition | Why | Leakage |
+|---|---|---|---|
+| `sqrt_T` | `sqrt(T)` | Option value and uncertainty grow with √T, not T | safe |
+| `is_monthly` | Expiry is the standard third-Friday monthly expiry | Monthly and weekly expiries differ in liquidity and pricing | safe |
+| `trading_days_to_expiry` | NYSE trading days between `quote_date` and `expire_date` | `dte` counts calendar days, including weekends and holidays | safe |
+| `day_of_week` | Weekday of `quote_date` | Friday quotes lose a weekend of time value by Monday | safe |
+
+### 2. Rates and forward price (needs `r`)
+
+| Feature | Definition | Why | Leakage |
+|---|---|---|---|
+| `discount` | `exp(-r * T)` | Present value of $1 at expiry | safe |
+| `fwd_log_moneyness` | `log(K / (S * exp(r * T)))` | Moneyness against the forward price, the standard input in pricing models | safe |
+| `term_spread` | `DGS6MO - DGS1MO` | Slope of the short end of the rate curve | safe |
+
+### 3. Stock history (from `data/TSLA_stock.csv` or `underlying_last`, past data only)
+
+| Feature | Definition | Why | Leakage |
+|---|---|---|---|
+| `ret_1d`, `ret_5d`, `ret_21d` | Trailing log returns of the stock | Recent momentum or crashes move option prices | safe if trailing |
+| `rv_10d`, `rv_20d` | Trailing realized volatility (beside the 60-day `hist_vol`) | Short windows react faster to changes in volatility | safe if trailing |
+| `vol_ratio` | `rv_10d / rv_60d` | Whether volatility is rising or falling | safe if trailing |
+| `parkinson_vol`, `garman_klass_vol` | Volatility from daily open/high/low/close | More precise than close-to-close volatility. These use price ratios, so the split adjustment in the CSV doesn't affect them. | safe if trailing |
+| `drawdown_52w` | `S / (52-week high) - 1` | How far the stock is below its recent high | safe if trailing |
+| `log_stock_volume` | `log` of daily share volume | Overall trading activity in the stock | safe if from the previous day, care if same day |
+| `vol_scaled_moneyness` | `log(K / S) / (hist_vol * sqrt(T))` | Distance of the strike from the stock price in standard deviations. Comparable across calm and volatile periods. | safe |
+
+Returns and the 52-week high must use split-adjusted prices (the CSV `Close`, not `underlying_last`), or the split dates show up as -80% and -67% returns.
+
+### 4. Market-wide (needs outside data)
+
+| Feature | Source | Why | Leakage |
+|---|---|---|---|
+| `vix` | VIX index, for example FRED series `VIXCLS` | Overall market fear level | safe (same-day close is public market data) |
+| `qqq_ret_5d`, `qqq_rv_20d` | QQQ archives in `raw_zips/` | Tech-market moves and volatility | safe if trailing |
+
+### 5. Events (needs outside data)
+
+| Feature | Source | Why | Leakage |
+|---|---|---|---|
+| `days_to_earnings` | TSLA earnings dates | Option prices rise ahead of earnings | safe (earnings dates are announced in advance) |
+| `spans_earnings` | 1 if an earnings date falls between `quote_date` and `expire_date` | Likely the largest single driver of TSLA option prices beyond the basics | safe |
+
+### 6. Option-market information
+
+| Feature | Leakage-safe version | Why | Leakage |
+|---|---|---|---|
+| `iv_lag1` | Previous trading day's IV for the same contract | Market volatility expectation without using today's price | care: never use same-day `iv` |
+| `atm_iv_lag1` | Previous day's ATM IV for the same expiry | Same as above, available for every strike | care: previous day only |
+| `iv_term_slope_lag1`, `iv_skew_lag1` | Previous day's ATM IV at long vs short expiries, and OTM put vs call IV | Shape of the market's volatility expectations | care: previous day only |
+| `log1p_volume`, `volume_missing` | `log(1 + volume)` and a flag for missing volume (6.8% of rows) | Trading activity in the contract | care: not a price, but only known at end of day |
+
+The raw parquet also has vendor greeks (`c_delta`, `c_gamma`, `c_vega`, `c_theta`, `c_rho` and the put versions). They are computed from same-day IV, so they carry the same leakage risk as `iv`. Leave them out, or use only previous-day values.
+
+### 7. Model-based (for the hybrid NN)
+
+| Feature | Definition | Why | Leakage |
+|---|---|---|---|
+| `bs_price_over_S` | Black-Scholes price using `hist_vol` and `r`, divided by `S` | A simple model price for the NN to correct | safe |
+| `bs_delta` | Black-Scholes delta using `hist_vol` and `r` | Sensitivity to the stock price, without using IV | safe |
+| `binomial_price_over_S` | The binomial pricer's output divided by `S` | Input for the hybrid model (benchmark price + NN correction). Produced by `binominal.py`, not by `build_features()`. | safe if the pricer uses only safe inputs |
+
+TSLA pays no dividends, so there is no dividend feature. Add one (for example dividend yield) if AAPL or QQQ are added later.
+
+### Priority
+
+The candidates with the best value for the effort:
+- `fwd_log_moneyness` and `vol_scaled_moneyness`: cheap to compute and standard in pricing
+- `iv_lag1` / `atm_iv_lag1`: the leakage-safe way to test research question 2
+- `spans_earnings`: earnings are a major driver of TSLA option prices
+
 ## Leakage rules
 
 - **No feature may use information from after `quote_date`.** For example, a centered rolling window or next-day prices.
@@ -73,7 +152,8 @@ The option data is not split-adjusted. TSLA split 5-for-1 on 2020-08-31 and 3-fo
 
 ## Open decisions
 
-- Which features the first model version uses.
+- Which features the first model version uses (planned and candidate features are both on the table).
+- Where to get outside data for candidates: VIX, TSLA earnings dates.
 - How to use `iv`, if at all.
 - Whether `r` and `hist_vol` come from the CSVs in `data/`, and how those files are produced.
 - How to handle missing `volume` (6.8% of rows) if it becomes a feature.
