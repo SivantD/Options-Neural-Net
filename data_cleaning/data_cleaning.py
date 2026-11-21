@@ -82,3 +82,14 @@ df = df[df['mid'].between(df['intrinsic'] - TOL, df['upper_bound'] + TOL)]
 
 print(f'df shape after no-arbitrage pricing = {df.shape}')
 # print(df.head().to_string())
+
+## -- 6. Liquidity and Data Quality filters ------------------------------
+# Relative spread filters
+df['relative_spread'] = (df['ask'] - df['bid']) / df['mid']         # relative spread for each option
+df = df[df['relative_spread'] <= 0.5]
+
+# IV filter
+df = df[~df['iv'].isna() & df['iv'] > 0]
+
+print(f'df shape after liquidity filter = {df.shape}')
+print(f'iv nans = {df['iv'].isna().sum()}')
