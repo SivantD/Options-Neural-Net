@@ -6,7 +6,28 @@ import numpy as np
 import pandas as pd
 import duckdb
 
+## -- Constant data ------------------------------------------------------
+HOLIDAY_DATES = [
+    "2018-12-05",  # National Day of Mourning (George H.W. Bush)
+    "2022-01-17",  # Martin Luther King Jr. Day
+    "2022-02-21",  # Presidents' Day
+    "2022-04-15",  # Good Friday
+    "2022-05-30",  # Memorial Day
+    "2022-06-20",  # Juneteenth (observed)
+    "2022-07-04",  # Independence Day
+    "2022-09-05",  # Labor Day
+    "2022-11-24",  # Thanksgiving
+    "2022-12-26",  # Christmas Day (observed)
+]
+
+TOL = 1e-6
+
+## -----------------------------------------------------------------------
 con = duckdb.connect()
+
+# Market-closed dates as a DuckDB table, used by the trading-calendar filter
+con.sql("CREATE OR REPLACE TABLE holidays (holiday_date DATE)")
+con.executemany("INSERT INTO holidays VALUES (?)", [[d] for d in HOLIDAY_DATES])
 
 con.sql("""
     CREATE OR REPLACE VIEW options AS SELECT quote_date, underlying_last, expire_date, dte, c_iv, c_volume, c_last, c_bid, c_ask,
@@ -37,8 +58,27 @@ con.sql("""
 # 2. 
 df = con.sql("""
     SELECT * FROM options_long
-    WHERE bid IS NOT NULL AND ask IS NOT NULL
+    WHERE CAST(quote_date AS DATE) NOT IN (SELECT holiday_date FROM holidays)  -- trading-calendar filter
+      AND bid IS NOT NULL AND ask IS NOT NULL
       AND bid > 0 AND ask >= bid AND dte > 0 AND dte <= 180
 """).df()
 
-print(df.shape)
+print(f'df shape till maturity filtering = {df.shape}')
+# print(df.columns)
+
+# Create the mid price of an option
+df['mid'] = (df['bid'] + df['ask']) / 2
+# print(df.head().to_string())
+
+## -- 5. No Arbitrage price bounds --------------------------------------
+is_call = df['option_type'].eq('call')      # boolean -- True if option type is `call` else False
+# Define underlying price (S) and strike (K)
+S, K = df['underlying_last'], df['strike']
+# Get intrinsic and upper bound values for each option
+df['intrinsic'] = np.where(is_call, S - K, K - S).clip(min=0)
+df['upper_bound'] = np.where(is_call, S, K)
+# Filter: intrinsic <= mid <= upper bound
+df = df[df['mid'].between(df['intrinsic'] - TOL, df['upper_bound'] + TOL)]
+
+print(f'df shape after no-arbitrage pricing = {df.shape}')
+# print(df.head().to_string())
