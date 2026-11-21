@@ -2,7 +2,7 @@ import pandas as pd
 import numpy as np
 
 from build_database.read_raw import save_parq, read_db
-from build_database.cleansing import data_test, filter
+
 
 def main():
     save_parq()
