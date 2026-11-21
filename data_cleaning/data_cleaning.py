@@ -1,10 +1,17 @@
 ### File to make cleaned data for options project
 ###
+### Usage (from the repository root):
+###     python -m data_cleaning.data_cleaning
 ###
+### Or from another script:
+###     from build_database.read_raw import save_parq, read_db
+###     from data_cleaning.data_cleaning import clean_options
+###     save_parq()
+###     tsla_df = read_db("tsla")
+###     clean_df = clean_options(tsla_df)
 
 import numpy as np
 import pandas as pd
-import duckdb
 
 ## -- Constant data ------------------------------------------------------
 HOLIDAY_DATES = [
@@ -21,108 +28,120 @@ HOLIDAY_DATES = [
 ]
 
 TOL = 1e-6
-ATM_WINDOW = 0.025 # keep strikes within +- 2.5% of the underlying price around the ATM strike
-ATM_MAX_GAP = 0.05 # drop expiries whose ATM strike is > 5% away from the underlying
+MIN_DTE, MAX_DTE = 7, 180   # maturity window in days
+MAX_REL_SPREAD = 0.2        # max (ask - bid) / mid
+ATM_WINDOW = 0.025          # keep strikes within +- 2.5% of the underlying price around the ATM strike
+ATM_MAX_GAP = 0.05          # drop expiries whose ATM strike is > 5% away from the underlying
 
-## -----------------------------------------------------------------------
-con = duckdb.connect()
+# Columns shared by the call and put of the same (quote_date, expire_date, strike)
+SHARED_COLS = ['ticker', 'quote_date', 'underlying_last', 'expire_date', 'dte', 'strike']
+# Per-option fields: output name -> raw column c_<name> for calls, p_<name> for puts
+OPTION_FIELDS = ['bid', 'ask', 'iv', 'last', 'volume']
 
-# Market-closed dates as a DuckDB table, used by the trading-calendar filter
-con.sql("CREATE OR REPLACE TABLE holidays (holiday_date DATE)")
-con.executemany("INSERT INTO holidays VALUES (?)", [[d] for d in HOLIDAY_DATES])
 
-con.sql("""
-    CREATE OR REPLACE VIEW options AS SELECT quote_date, underlying_last, expire_date, dte, c_iv, c_volume, c_last, c_bid, c_ask,
-    strike, p_bid, p_ask, p_last, p_iv, p_volume FROM read_parquet('parquet/*/*.parquet', union_by_name = true)
-    """)
+## -- 1. Reshape: one row per call and one row per put ---------------------
+def to_long(raw_df):
+    """Split each raw row (call + put side by side) into a call row and a put row.
 
-# Split each row into a call row and a put row (wide -> long)
-con.sql("""
-    CREATE OR REPLACE VIEW options_long AS
-    SELECT quote_date, underlying_last, expire_date, dte, strike,
-           'call' AS option_type,
-           c_bid AS bid, c_ask AS ask, c_last AS last, c_iv AS iv, c_volume AS volume
-    FROM options
-    UNION ALL
-    SELECT quote_date, underlying_last, expire_date, dte, strike,
-           'put' AS option_type,
-           p_bid AS bid, p_ask AS ask, p_last AS last, p_iv AS iv, p_volume AS volume
-    FROM options
-    """)
+    Fields missing from raw_df (e.g. `last`, `volume` when read_db doesn't select them)
+    are simply left out.
+    """
+    shared = [c for c in SHARED_COLS if c in raw_df.columns]
+    fields = [f for f in OPTION_FIELDS if f'c_{f}' in raw_df.columns and f'p_{f}' in raw_df.columns]
 
-## Testing connections -- uncomment when needed
-# con.sql("DESCRIBE options").show() # column names and types
-# con.sql("SUMMARIZE options").show() # min, max, nulls, approx
-# con.sql("SELECT * FROM options LIMIT 5").show() # a peek
+    parts = []
+    for option_type, prefix in [('call', 'c_'), ('put', 'p_')]:
+        part = raw_df[shared + [prefix + f for f in fields]].rename(columns={prefix + f: f for f in fields})
+        part.insert(len(shared), 'option_type', option_type)
+        parts.append(part)
+    return pd.concat(parts, ignore_index=True)
 
-## Build the pandas df
-# 1. bid > 0
-# 2. 
-df = con.sql("""
-    SELECT * FROM options_long
-    WHERE CAST(quote_date AS DATE) NOT IN (SELECT holiday_date FROM holidays)  -- trading-calendar filter
-      AND bid IS NOT NULL AND ask IS NOT NULL
-      AND bid > 0 AND ask >= bid AND dte >= 7 AND dte <= 180
-""").df()
 
-print(f'df shape till maturity filtering = {df.shape}')
-# print(df.columns)
+## -- 7 (helper). ATM strike per expiry -----------------------------------
+def find_atm_strikes(raw_df):
+    """ATM strike for each (quote_date, expire_date): the listed strike closest to underlying_last.
 
-# Create the mid price of an option
-df['mid'] = (df['bid'] + df['ask']) / 2
-# print(df.head().to_string())
+    Uses ALL listed strikes in raw_df, not only the ones that survive the filters,
+    so a bad quote can't shift the ATM. Calls and puts share the same ATM strike.
+    On an exact tie the lower strike wins (sort by dist, then strike).
+    """
+    listed = raw_df[['quote_date', 'expire_date', 'strike', 'underlying_last']].drop_duplicates()
+    listed = listed.assign(dist=(listed['strike'] - listed['underlying_last']).abs())
+    return (listed.sort_values(['quote_date', 'expire_date', 'dist', 'strike'])
+                  .drop_duplicates(['quote_date', 'expire_date'])
+                  [['quote_date', 'expire_date', 'strike']]
+                  .rename(columns={'strike': 'atm_strike'}))
 
-## -- 5. No Arbitrage price bounds --------------------------------------
-is_call = df['option_type'].eq('call')      # boolean -- True if option type is `call` else False
-# Define underlying price (S) and strike (K)
-S, K = df['underlying_last'], df['strike']
-# Get intrinsic and upper bound values for each option
-df['intrinsic'] = np.where(is_call, S - K, K - S).clip(min=0)
-df['upper_bound'] = np.where(is_call, S, K)
-# Filter: intrinsic <= mid <= upper bound
-df = df[df['mid'].between(df['intrinsic'] - TOL, df['upper_bound'] + TOL)]
 
-print(f'df shape after no-arbitrage pricing = {df.shape}')
-# print(df.head().to_string())
+## -- Full pipeline ---------------------------------------------------------
+def clean_options(raw_df, verbose=True):
+    """Clean a raw wide options DataFrame (e.g. read_db("tsla")) into one row per option.
 
-## -- 6. Liquidity and Data Quality filters ------------------------------
-# Relative spread filters
-df['relative_spread'] = (df['ask'] - df['bid']) / df['mid']         # relative spread for each option
-df = df[df['relative_spread'] <= 0.2]
+    raw_df needs: quote_date, expire_date, underlying_last, strike, dte,
+                  c_bid, c_ask, p_bid, p_ask, c_iv, p_iv
+    Optional:     ticker, c_last, p_last, c_volume, p_volume
+    """
+    def log(step, d):
+        if verbose:
+            print(f'{step:<32} {d.shape}')
 
-# IV filter
-df = df[df['iv'].notna() & (df['iv'] > 0)]   # parentheses needed: & binds tighter than >
+    # 1. Reshape
+    df = to_long(raw_df)
+    log('1. reshape', df)
 
-print(f'df shape after liquidity filter = {df.shape}')
-print(f'iv nans = {df['iv'].isna().sum()}')
+    # 2. Trading-calendar filter: drop quote dates when the market was closed
+    holidays = pd.to_datetime(HOLIDAY_DATES)
+    df = df[~df['quote_date'].dt.normalize().isin(holidays)]
 
-## -- 7. ATM strike window (last filter) ---------------------------------
-# The ATM strike is picked from ALL listed strikes for each (quote_date, expire_date),
-# not only the ones that survived the filters above, so a bad quote can't shift the ATM.
-# Calls and puts share the same ATM strike.
-listed = con.sql("""
-    SELECT DISTINCT quote_date, expire_date, strike, underlying_last
-    FROM options
-""").df()
-listed['dist'] = (listed['strike'] - listed['underlying_last']).abs()
+    # 3. Quote sanity checks
+    df = df[df['bid'].notna() & df['ask'].notna() & (df['bid'] > 0) & (df['ask'] >= df['bid'])]
 
-# Closest strike per expiry; on an exact tie the lower strike wins (sort by dist, then strike)
-atm = (listed.sort_values(['quote_date', 'expire_date', 'dist', 'strike'])
-             .drop_duplicates(['quote_date', 'expire_date'])
-             [['quote_date', 'expire_date', 'strike']]
-             .rename(columns={'strike': 'atm_strike'}))
+    # 4. Maturity filter
+    df = df[df['dte'].between(MIN_DTE, MAX_DTE)]
+    log('2-4. calendar, quotes, maturity', df)
 
-df = df.merge(atm, on=['quote_date', 'expire_date'], how='left')
+    # Mid price of an option (the training target)
+    df = df.assign(mid=(df['bid'] + df['ask']) / 2)
 
-# Guard: some expiries have no strike near the money, so their "ATM" isn't at the money.
-# These are adjusted SolarCity contracts (2016-18, ATM > 50% from S) and newly listed
-# expiries during big price moves (2020-21, ATM 5-14% from S).
-atm_gap = (df['atm_strike'] - df['underlying_last']).abs() / df['underlying_last']
-df = df[atm_gap <= ATM_MAX_GAP]
+    # 5. No-arbitrage price bounds: intrinsic <= mid <= upper bound
+    is_call = df['option_type'].eq('call')
+    S, K = df['underlying_last'], df['strike']
+    df = df.assign(intrinsic=np.where(is_call, S - K, K - S).clip(min=0),
+                   upper_bound=np.where(is_call, S, K))
+    df = df[df['mid'].between(df['intrinsic'] - TOL, df['upper_bound'] + TOL)]
+    log('5. no-arbitrage bounds', df)
 
-# Window: |K - ATM| <= 2.5% of S (a % window, since prices span ~$100-$2,240 across the splits)
-df = df[(df['strike'] - df['atm_strike']).abs() <= ATM_WINDOW * df['underlying_last'] + TOL]
+    # 6. Liquidity and data-quality filters
+    df = df.assign(relative_spread=(df['ask'] - df['bid']) / df['mid'])
+    df = df[df['relative_spread'] <= MAX_REL_SPREAD]
+    df = df[df['iv'].notna() & (df['iv'] > 0)]   # parentheses needed: & binds tighter than >
+    log('6. liquidity, iv', df)
 
-print(f'df shape after ATM window = {df.shape}')
+    # 7. ATM strike window (last filter)
+    df = df.merge(find_atm_strikes(raw_df), on=['quote_date', 'expire_date'], how='left')
 
-print(df.describe())
+    # Guard: some expiries have no strike near the money, so their "ATM" isn't at the money.
+    # These are adjusted SolarCity contracts (2016-18, ATM > 50% from S) and newly listed
+    # expiries during big price moves (2020-21, ATM 5-14% from S).
+    atm_gap = (df['atm_strike'] - df['underlying_last']).abs() / df['underlying_last']
+    df = df[atm_gap <= ATM_MAX_GAP]
+
+    # Window: |K - ATM| <= 2.5% of S (a % window, since prices span ~$100-$2,240 across the splits)
+    df = df[(df['strike'] - df['atm_strike']).abs() <= ATM_WINDOW * df['underlying_last'] + TOL]
+    log('7. ATM window', df)
+
+    return df.reset_index(drop=True)
+
+
+def main():
+    from build_database.read_raw import save_parq, read_db
+
+    save_parq()
+    tsla_df = read_db("tsla")
+    clean_df = clean_options(tsla_df)
+    print(clean_df.describe())
+    return clean_df
+
+
+if __name__ == "__main__":
+    main()

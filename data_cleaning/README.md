@@ -2,27 +2,45 @@
 
 This folder turns the raw end-of-day option parquet files into a cleaned dataset that the pricing models can use. The output is a pandas DataFrame with one row per contract (call or put) per quote date.
 
-**Status:** all seven pipeline steps are implemented in `data_cleaning.py`, including the ±2.5% ATM window (`ATM_WINDOW = 0.025`). Still to do: a duplicate-row assertion on the output, saving the output to disk, and the open decisions listed at the end.
+**Status:** all seven pipeline steps are implemented in `clean_options()` in `data_cleaning.py`. Still to do: a duplicate-row assertion on the output, saving the output to disk, and the open decisions listed at the end.
 
 ## Input
 
-`parquet/<ticker>/*.parquet` is produced by `build_parquet.py` at the repository root. Each raw row holds both the call and the put for one `(quote_date, expire_date, strike)`.
+The raw data is loaded with the helpers in `build_database/read_raw.py`:
 
-DuckDB reads these columns:
+- `save_parq()` builds `options_raw.ddb`, a DuckDB database in the repository root, with one table per ticker from `parquet/<ticker>/*.parquet`. Tables that already exist are not rebuilt, and tickers with no `parquet/<ticker>/` folder are skipped. The `.ddb` file is ignored by git.
+- `read_db(ticker)` returns that ticker's table as a pandas DataFrame in the raw wide format: each row holds both the call and the put for one `(quote_date, expire_date, strike)`.
+
+The parquet files themselves are produced by `build_parquet.py` at the repository root.
+
+Columns returned by `read_db()`:
 
 | Column | Description |
 |---|---|
+| `ticker` | Underlying symbol |
 | `quote_date` | Trading date of the quote |
 | `underlying_last` | Last price of the underlying |
 | `expire_date` | Option expiration date |
 | `dte` | Days to expiration |
 | `strike` | Strike price |
-| `c_bid`, `c_ask`, `c_last`, `c_iv`, `c_volume` | Call quote fields |
-| `p_bid`, `p_ask`, `p_last`, `p_iv`, `p_volume` | Put quote fields |
+| `c_bid`, `c_ask`, `c_iv`, `c_last`, `c_volume` | Call quote fields |
+| `p_bid`, `p_ask`, `p_iv`, `p_last`, `p_volume` | Put quote fields |
+
+`clean_options()` requires the bid, ask and IV columns. `ticker`, `last` and `volume` are optional and are carried into the output when present.
+
+Changes made to `read_raw.py` for this pipeline: `root` is now the repository folder (`Path(__file__).resolve().parents[1]`) instead of a hard-coded Windows path, `save_parq()` skips tickers with no parquet folder, and `read_db()` also selects `c_last`, `p_last`, `c_volume` and `p_volume`.
 
 ## Pipeline
 
-Steps 1–4 run in DuckDB, which reads the parquet files and returns a pandas DataFrame. Steps 5–7 run in pandas.
+All steps run in pandas inside `clean_options(raw_df)`:
+
+| Function | Role |
+|---|---|
+| `to_long(raw_df)` | Step 1, reshape |
+| `find_atm_strikes(raw_df)` | ATM strike per expiry for step 7, from all listed strikes |
+| `clean_options(raw_df, verbose=True)` | Runs steps 1–7 and prints the shape after each stage |
+
+The settings are constants at the top of `data_cleaning.py`: `HOLIDAY_DATES`, `TOL = 1e-6`, `MIN_DTE = 7`, `MAX_DTE = 180`, `MAX_REL_SPREAD = 0.2`, `ATM_WINDOW = 0.025` and `ATM_MAX_GAP = 0.05`.
 
 Row counts for TSLA after each stage:
 
@@ -31,18 +49,18 @@ Row counts for TSLA after each stage:
 | 1. Reshape | 7,813,554 |
 | 2–4. Calendar, quote and maturity filters | 4,183,832 |
 | 5. Price bounds | 3,902,672 |
-| 6. Liquidity and data quality | 3,534,598 |
-| 7. ATM strike window (±2.5%) | **196,150** |
+| 6. Liquidity and data quality | 3,258,842 |
+| 7. ATM strike window (±2.5%) | **195,443** |
 
 ### 1. Reshape calls and puts
 
-The `options_long` DuckDB view splits each raw row into two rows:
+`to_long()` splits each raw row into two rows:
 
 | Column | Values |
 |---|---|
-| `quote_date`, `underlying_last`, `expire_date`, `dte`, `strike` | Shared contract and market fields |
+| `ticker`, `quote_date`, `underlying_last`, `expire_date`, `dte`, `strike` | Shared contract and market fields |
 | `option_type` | `'call'` or `'put'` |
-| `bid`, `ask`, `last`, `iv`, `volume` | Taken from `c_*` for calls and `p_*` for puts |
+| `bid`, `ask`, `iv`, `last`, `volume` | Taken from `c_*` for calls and `p_*` for puts. `last` and `volume` are included only if `raw_df` has them. |
 
 This doubles the row count (for TSLA, 3,906,777 → 7,813,554).
 
@@ -50,7 +68,7 @@ This doubles the row count (for TSLA, 3,906,777 → 7,813,554).
 
 Drop quote dates when the market was closed. There are no weekend dates, but TSLA has rows on **10 NYSE closure days**: the National Day of Mourning for George H.W. Bush (2018-12-05) and nine 2022 holidays. These look like vendor snapshots rather than real trading days.
 
-The dates are hard-coded in `HOLIDAY_DATES` at the top of `data_cleaning.py`, loaded into a DuckDB `holidays` table, and excluded with `quote_date NOT IN holidays`. The list was checked against the full NYSE calendar from `pandas_market_calendars` for 2016–2023, and it matches the data's non-trading dates exactly. Before adding another ticker, recheck the list, because other archives may have different stray dates.
+The dates are hard-coded in `HOLIDAY_DATES` at the top of `data_cleaning.py`, and rows whose `quote_date` falls on one of them are dropped. The list was checked against the full NYSE calendar from `pandas_market_calendars` for 2016–2023, and it matches the data's non-trading dates exactly. Before adding another ticker, recheck the list, because other archives may have different stray dates.
 
 Nine NYSE trading days are missing from the TSLA data (for example 2016-04-18 and 2020-11-27). This does not affect the filter, but those dates have no rows.
 
@@ -101,10 +119,10 @@ The violations are mostly deep in-the-money contracts, where the underlying pric
 
 ### 6. Liquidity and data-quality filters
 
-- **Relative spread:** `relative_spread = (ask - bid) / mid`, keep `<= 0.5`.
+- **Relative spread:** `relative_spread = (ask - bid) / mid`, keep `<= 0.2` (`MAX_REL_SPREAD`).
 - **Implied volatility:** keep `iv` not NULL and `iv > 0`.
 
-**Why relative spread.** The true price lies somewhere between the bid and the ask, so the wider the spread, the noisier `mid` is as a training target. The spread is divided by `mid` because spreads grow with price: a $0.50 spread is tight on a $50 option and useless on a $0.60 option. A cutoff of 0.5 means the bid is 60% of the ask, so the price is only known to within ±25% of the mid. That is a loose cutoff that only removes very bad quotes.
+**Why relative spread.** The true price lies somewhere between the bid and the ask, so the wider the spread, the noisier `mid` is as a training target. The spread is divided by `mid` because spreads grow with price: a $0.50 spread is tight on a $50 option and useless on a $0.60 option. A cutoff of 0.2 means the bid is at least about 82% of the ask, so the price is known to within ±10% of the mid. The cutoff was first set to a looser 0.5 (bid 60% of ask, ±25% of mid) and later tightened to 0.2.
 
 Relative spread, measured before the ATM window with the earlier `dte > 0` cutoff:
 
@@ -113,7 +131,7 @@ Relative spread, measured before the ATM window with the earlier `dte > 0` cutof
 | Near ATM (within $7.50 of `S`) | 2.6% | 7.8% | 0.04% | 0.70% |
 | All other strikes | 3.2% | 43.9% | 9.14% | 16.65% |
 
-Near the money, TSLA quotes are tight, so this filter mainly acts as a safety check. `relative_spread` is kept as a column for weighting training rows or for judging model errors against the spread.
+Near the money, TSLA quotes are tight, so the 0.2 cutoff removes about 0.7% of near-the-money rows. `relative_spread` is kept as a column for weighting training rows or for judging model errors against the spread.
 
 **Volume is not used as a hard filter.** About 14% of near-the-money rows have zero or NULL volume. The target is the bid/ask midpoint, which is still a live market quote on days with no trades. Only `last` goes stale. Requiring `volume > 0` would drop that 14% and tilt the sample toward busier days, so `volume` is kept as a feature column instead. Add `volume > 0` if the project ends up using `last`.
 
@@ -144,7 +162,7 @@ The width has to be at least the gap between strikes, or most expiries keep only
 | 2020–2022 | 0.62% | 1.53% |
 | After the 2022 split | 1.34% | 2.72% |
 
-Share of expiries for each window width (after steps 1–6):
+Share of expiries for each window width (after steps 1–6, measured with the earlier 0.5 spread cutoff):
 
 | Window | Rows | Median strikes | Only 1 strike | ≥3 strikes: pre-2020 | 2020–22 | post-2022 |
 |---|---|---|---|---|---|---|
@@ -164,13 +182,17 @@ Share of expiries for each window width (after steps 1–6):
 - **Adjusted SolarCity contracts** (2016–2018, 113 expiries, 410 rows). After the Nov 2016 SolarCity merger, its options were converted to deliver about 11 TSLA shares instead of 100, so their strikes ($11–$46) and prices aren't comparable to normal TSLA options. Their "ATM" is more than 50% from the stock price.
 - **Newly listed expiries during large price moves** (mostly 2020–2021, 17 expiries, 64 rows). These are real TSLA contracts whose strikes were set before a large price move, so their ATM is 5–14% from the stock price.
 
-The guard removes both groups (130 expiries, 474 rows). Every kept ATM is within 4.9% of the stock price.
+The guard removes both groups (130 expiries and 474 rows, measured with the earlier 0.5 spread cutoff). Every kept ATM is within 4.9% of the stock price.
 
-**Strikes per expiry.** The number of strikes depends on how finely they are listed. If a strike in the range isn't listed or was removed by an earlier filter, the expiry keeps whatever remains. With the 2.5% window, the median TSLA expiry keeps 5 strikes, the 90th percentile 9, and 8.0% of expiries keep only 1. The maximum is 21, on late-2022 expiries with the 0.33-wide strikes created by the split adjustment.
+**Strikes per expiry.** The number of strikes depends on how finely they are listed. If a strike in the range isn't listed or was removed by an earlier filter, the expiry keeps whatever remains. With the 2.5% window, the median TSLA expiry keeps 5 strikes, the 90th percentile 9, and 8.1% of expiries keep only 1. The maximum is 21, on late-2022 expiries with the 0.33-wide strikes created by the split adjustment.
 
 ## Output
 
-A pandas DataFrame of 196,150 TSLA rows across 18,994 expiries (with the 2.5% window), with the `options_long` columns plus `mid`, `intrinsic`, `upper_bound`, `relative_spread` and `atm_strike`.
+`clean_options()` returns a pandas DataFrame of 195,443 TSLA rows (97,721 calls and 97,722 puts across 18,992 expiries), with 17 columns:
+
+`ticker`, `quote_date`, `underlying_last`, `expire_date`, `dte`, `strike`, `option_type`, `bid`, `ask`, `iv`, `last`, `volume`, `mid`, `intrinsic`, `upper_bound`, `relative_spread`, `atm_strike`
+
+`volume` is missing (NaN) on 13,256 rows (6.8%) because it is missing in the raw data. Decide how to handle it before using it as a feature, for example by filling with 0 or adding a missing-value flag.
 
 ### Checks on the output
 
@@ -194,15 +216,28 @@ Consequences:
 
 ## Running
 
-From the repository root, so that the relative `parquet/` path resolves:
+From the repository root, run it as a module so that `build_database` can be imported:
 
 ```bash
 source .venv/bin/activate
-python data_cleaning/data_cleaning.py
+python -m data_cleaning.data_cleaning
+```
+
+This calls `save_parq()`, then `read_db("tsla")`, then `clean_options()`, and prints the shape after each step and a summary of the output. `python data_cleaning/data_cleaning.py` does not work, because Python then can't find `build_database`.
+
+From another script, for example `binominal.py`:
+
+```python
+from build_database.read_raw import save_parq, read_db
+from data_cleaning.data_cleaning import clean_options
+
+save_parq()
+tsla_df = read_db("tsla")
+clean_df = clean_options(tsla_df)
 ```
 
 ## Open decisions
 
-- Whether to require a minimum number of strikes per expiry (8.0% of expiries keep only one with the 2.5% window).
-- The relative-spread cutoff (0.5 now; 0.2 would remove 0.7% of near-the-money rows).
+- Whether to require a minimum number of strikes per expiry (8.1% of expiries keep only one with the 2.5% window).
 - Whether to require `volume > 0` (current choice: no, keep volume as a feature).
+- How to handle missing `volume` (6.8% of output rows) if it is used as a feature.

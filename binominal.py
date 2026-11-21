@@ -18,11 +18,6 @@ def main():
     paired_df = tsla_df.loc[call_mask & put_mask].copy()
     print('paired_df: ', paired_df.shape)
 
-    data_test(
-        paired_df,
-        features=["underlying_last", "strike", "dte", "moneyness"],
-        targets=["c_mid", "p_mid"],
-    )
 
     '''version 2 separate mask for call and put then combined to one'''
     call_df = tsla_df[call_mask].copy().assign(is_call=1)
