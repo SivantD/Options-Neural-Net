@@ -19,11 +19,16 @@ import pandas as pd
 
 DATA_DIR = Path(__file__).resolve().parents[1] / 'data'
 VOL_PATH = DATA_DIR / 'TSLA_vol.csv'      # vol_60d: 60-day realized vol through the previous day
+STOCK_PATH = DATA_DIR / 'TSLA_stock.csv'  # daily split-adjusted OHLC from yfinance (from 2015-09-01)
 
 # Model columns (see features/README.md and the main README's lag experiment)
 TARGET = 'mid_over_S'
 FEATURES = ['is_call', 'moneyness', 'log_moneyness', 'T', 'intrinsic_over_S', 'r', 'hist_vol']
 LAG_FEATURES = ['mid_over_S_lag1']        # lag experiment only, not the main no-lag models
+# Built but not yet chosen for a model (candidate features in features/README.md)
+CANDIDATE_FEATURES = ['discount', 'fwd_log_moneyness', 'term_spread',
+                      'ret_1d', 'ret_5d', 'ret_21d', 'rv_10d', 'rv_20d', 'vol_ratio',
+                      'vol_scaled_moneyness']
 
 # One option contract across quote dates
 CONTRACT_KEY = ['expire_date', 'strike', 'option_type']
@@ -32,7 +37,8 @@ CONTRACT_KEY = ['expire_date', 'strike', 'option_type']
 def build_features(clean_df):
     """Add model features and the scaled target to the cleaned options DataFrame.
 
-    Returns a copy of clean_df with the TARGET, FEATURES and LAG_FEATURES columns added.
+    Returns a copy of clean_df with the TARGET, FEATURES, LAG_FEATURES and
+    CANDIDATE_FEATURES columns added.
     Never removes rows. The feature `r` is not computed here: clean_options() adds it
     (add_risk_free_rate() in data_cleaning.py), so all models share the cleaning's rate.
     """
@@ -57,6 +63,20 @@ def build_features(clean_df):
     # Market inputs (r is already in clean_df, see the docstring)
     df['hist_vol'] = dates.map(load_hist_vol()).to_numpy()
 
+    # Rates and forward price. TSLA pays no dividends, so the forward is S * exp(r T).
+    df['discount'] = np.exp(-df['r'] * df['T'])
+    df['fwd_log_moneyness'] = np.log(K / (S * np.exp(df['r'] * df['T'])))
+    rates = load_rates()
+    df['term_spread'] = dates.map(rates['DGS6MO_cc_proxy'] - rates['DGS1MO_cc_proxy']).to_numpy()
+
+    # Stock history: trailing windows ending on quote_date. The same-day close is the
+    # price in underlying_last, so it is known at quote time (unlike future closes).
+    # Note hist_vol (vol_60d) instead ends the day before.
+    history = stock_history_features(load_close())
+    for col in history.columns:
+        df[col] = dates.map(history[col]).to_numpy()
+    df['vol_scaled_moneyness'] = df['log_moneyness'] / (df['hist_vol'] * np.sqrt(df['T']))
+
     # Lag experiment: same contract's target on its previous quote date in the data
     df['mid_over_S_lag1'] = lag_by_contract(df, TARGET)
 
@@ -64,6 +84,37 @@ def build_features(clean_df):
 
 
 ## -- Helpers ---------------------------------------------------------------
+def load_rates():
+    """Daily Treasury yields indexed by date: the same parquet add_risk_free_rate() uses for r."""
+    from data_cleaning.data_cleaning import RATE_PATH
+    rates = pd.read_parquet(RATE_PATH)
+    return rates.set_index(pd.to_datetime(rates['quote_date']).dt.normalize())
+
+
+def load_close():
+    """Daily split-adjusted close indexed by date. Prices must be split-adjusted here:
+    underlying_last is not, so its returns would show -80% and -67% on the split dates."""
+    stock = pd.read_csv(STOCK_PATH, skiprows=[1, 2], usecols=['Price', 'Close'],  # rows 1-2: yfinance
+                        parse_dates=['Price'])                                     # Ticker/Date headers
+    return stock.rename(columns={'Price': 'Date'}).set_index('Date')['Close']
+
+
+def stock_history_features(close):
+    """Trailing returns and realized vols per stock date. Each window ends on that date.
+
+    Returns are log returns over 1, 5 and 21 trading days. Realized vols are the
+    annualized (sqrt 252) std of daily log returns, like vol_60d.
+    """
+    log_close = np.log(close)
+    daily = log_close.diff()
+    rv = lambda n: daily.rolling(n).std() * np.sqrt(252)
+    out = pd.DataFrame({f'ret_{n}d': log_close.diff(n) for n in (1, 5, 21)})
+    out['rv_10d'] = rv(10)
+    out['rv_20d'] = rv(20)
+    out['vol_ratio'] = out['rv_10d'] / rv(60)
+    return out
+
+
 def load_hist_vol():
     """vol_60d indexed by date. Uses vol_60d only: Close is split-adjusted, unlike the option data."""
     vol = pd.read_csv(VOL_PATH, parse_dates=['Date'])

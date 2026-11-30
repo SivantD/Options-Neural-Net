@@ -8,6 +8,7 @@ This folder turns the cleaned option data from `data_cleaning/` into model input
 from features.feature_engineering import TARGET, FEATURES, LAG_FEATURES
 X = feat_df[FEATURES]                  # main no-lag models
 X_lag = feat_df[FEATURES + LAG_FEATURES]  # lag experiment
+# CANDIDATE_FEATURES: built, not yet chosen for a model
 y = feat_df[TARGET]
 ```
 
@@ -81,21 +82,25 @@ Leakage column: **safe** = uses only `S`, `K`, dates or past data. **care** = se
 | `trading_days_to_expiry` | NYSE trading days between `quote_date` and `expire_date` | `dte` counts calendar days, including weekends and holidays | safe |
 | `day_of_week` | Weekday of `quote_date` | Friday quotes lose a weekend of time value by Monday | safe |
 
-### 2. Rates and forward price (needs `r`)
+### 2. Rates and forward price (needs `r`) — implemented
+
+Built by `build_features()` and listed in `CANDIDATE_FEATURES`, not in `FEATURES`, until the team picks them for a model.
 
 | Feature | Definition | Why | Leakage |
 |---|---|---|---|
 | `discount` | `exp(-r * T)` | Present value of $1 at expiry | safe |
 | `fwd_log_moneyness` | `log(K / (S * exp(r * T)))` | Moneyness against the forward price, the standard input in pricing models | safe |
-| `term_spread` | `DGS6MO - DGS1MO` | Slope of the short end of the rate curve | safe |
+| `term_spread` | `DGS6MO - DGS1MO`, continuously compounded (`*_cc_proxy` columns of `parquet/market_data/fed_rates.parquet`) | Slope of the short end of the rate curve | safe |
 
 ### 3. Stock history (from `data/TSLA_stock.csv` or `underlying_last`, past data only)
 
+**Implemented:** `ret_1d`, `ret_5d`, `ret_21d`, `rv_10d`, `rv_20d`, `vol_ratio` and `vol_scaled_moneyness`, listed in `CANDIDATE_FEATURES`. The first six use the split-adjusted `Close` in `data/TSLA_stock.csv` (from 2015-09-01, so even the 60-day window behind `vol_ratio` is full on the first quote date). Their windows **end on `quote_date`**, which is safe: that day's close is the same price as `underlying_last` (median gap 0 after the split adjustment, largest 4.8% on 2020-12-18, TSLA's S&P 500 inclusion day). `hist_vol` ends one day earlier, so `rv_*` and `hist_vol` are offset by one day.
+
 | Feature | Definition | Why | Leakage |
 |---|---|---|---|
-| `ret_1d`, `ret_5d`, `ret_21d` | Trailing log returns of the stock | Recent momentum or crashes move option prices | safe if trailing |
-| `rv_10d`, `rv_20d` | Trailing realized volatility (beside the 60-day `hist_vol`) | Short windows react faster to changes in volatility | safe if trailing |
-| `vol_ratio` | `rv_10d / rv_60d` | Whether volatility is rising or falling | safe if trailing |
+| `ret_1d`, `ret_5d`, `ret_21d` | Trailing log returns of the stock over 1, 5 and 21 trading days | Recent momentum or crashes move option prices | safe if trailing |
+| `rv_10d`, `rv_20d` | Trailing realized volatility: annualized (√252) std of daily log returns, like `hist_vol` | Short windows react faster to changes in volatility | safe if trailing |
+| `vol_ratio` | `rv_10d / rv_60d`, with `rv_60d` on the same end-on-`quote_date` window (not `hist_vol`) | Whether volatility is rising or falling | safe if trailing |
 | `parkinson_vol`, `garman_klass_vol` | Volatility from daily open/high/low/close | More precise than close-to-close volatility. These use price ratios, so the split adjustment in the CSV doesn't affect them. | safe if trailing |
 | `drawdown_52w` | `S / (52-week high) - 1` | How far the stock is below its recent high | safe if trailing |
 | `log_stock_volume` | `log` of daily share volume | Overall trading activity in the stock | safe if from the previous day, care if same day |
