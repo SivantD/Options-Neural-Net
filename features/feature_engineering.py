@@ -25,7 +25,7 @@ def build_features(clean_df):
     df = clean_df.copy()
 
     # TODO: planned features (definitions in features/README.md)
-    #   is_call, moneyness, log_moneyness, T, mid_over_S, intrinsic_over_S, r, hist_vol
+    #   is_call, moneyness, log_moneyness, T, mid_over_S_lag1, intrinsic_over_S, r, hist_vol
     
 
     return df
