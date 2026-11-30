@@ -38,6 +38,7 @@ ATM_MAX_GAP = 0.05          # drop expiries whose ATM strike is > 5% away from t
 
 # Cleaned output goes to <repo>/data/cleaned/ (data/ is git-ignored)
 CLEAN_DIR = Path(__file__).resolve().parents[1] / 'data' / 'cleaned'
+RATE_PATH = Path(__file__).resolve().parents[1] / 'parquet' / 'market_data' / 'fed_rates.parquet'
 
 # One row per contract per quote date in the output
 UNIQUE_KEY = ['quote_date', 'expire_date', 'strike', 'option_type']
@@ -80,6 +81,59 @@ def find_atm_strikes(raw_df):
                   .drop_duplicates(['quote_date', 'expire_date'])
                   [['quote_date', 'expire_date', 'strike']]
                   .rename(columns={'strike': 'atm_strike'}))
+
+
+def add_risk_free_rate(df, rates_path=RATE_PATH):
+    """Add annual decimal `r` from same-date continuous Treasury rate proxies.
+
+    Use approximate maturity anchors of 30, 90, and 180 calendar days.
+    Hold the 1-month rate flat below 30 days; interpolate linearly above it.
+    These are par-yield-based proxies, not bootstrapped continuous zero rates.
+    Missing quote dates raise rather than silently using future observations.
+    """
+    # 1. Read the rates and match each option to its quote date.
+    rate_cols = ['DGS1MO_cc_proxy', 'DGS3MO_cc_proxy', 'DGS6MO_cc_proxy']
+    rates = pd.read_parquet(rates_path, columns=['quote_date', *rate_cols])
+    rates['quote_date'] = pd.to_datetime(rates['quote_date']).dt.normalize()
+    if rates['quote_date'].isna().any() or rates['quote_date'].duplicated().any():
+        raise ValueError('Rate data must have one valid row per quote date')
+
+    dates = pd.to_datetime(df['quote_date']).dt.normalize()
+    matched = rates.set_index('quote_date').reindex(dates)
+    yields = matched[rate_cols].to_numpy(dtype=float)
+    if not np.isfinite(yields).all():
+        raise ValueError('Missing or non-finite Treasury rates for option quote dates')
+
+    dte = df['dte'].to_numpy(dtype=float)
+    if not np.isfinite(dte).all() or ((dte < 0) | (dte > 180)).any():
+        raise ValueError('Rate interpolation requires finite DTE between 0 and 180 days')
+
+    rate_1m = yields[:, 0]
+    rate_3m = yields[:, 1]
+    rate_6m = yields[:, 2]
+
+    # 2. Start with the 1-month rate (also used for options below 30 days).
+    result = df.copy()
+    result['r'] = rate_1m
+
+    # 3. Between 30 and 90 days, move from the 1-month to the 3-month rate.
+    # Example: 60 days is halfway, so weight = 0.5.
+    between_1m_3m = (dte > 30) & (dte <= 90)
+    weight = (dte[between_1m_3m] - 30) / (90 - 30)
+    result.loc[between_1m_3m, 'r'] = (
+        rate_1m[between_1m_3m]
+        + weight * (rate_3m[between_1m_3m] - rate_1m[between_1m_3m])
+    )
+
+    # 4. Between 90 and 180 days, move from the 3-month to the 6-month rate.
+    between_3m_6m = dte > 90
+    weight = (dte[between_3m_6m] - 90) / (180 - 90)
+    result.loc[between_3m_6m, 'r'] = (
+        rate_3m[between_3m_6m]
+        + weight * (rate_6m[between_3m_6m] - rate_3m[between_3m_6m])
+    )
+
+    return result
 
 
 ## -- Full pipeline ---------------------------------------------------------
@@ -141,6 +195,8 @@ def clean_options(raw_df, verbose=True):
 
     df = df.reset_index(drop=True)
     check_no_duplicates(df)
+    df = add_risk_free_rate(df)
+    log('8. interpolate risk-free rate', df)
     return df
 
 
