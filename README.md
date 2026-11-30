@@ -52,9 +52,12 @@ Expected output naming: `aapl_options_eod.csv`, `nvda_options_eod.csv`, `tsla_op
 
 | Model | Planned role |
 |---|---|
-| Binomial-tree or finite-difference American pricer | Financial benchmark using permitted volatility information |
+| Black–Scholes–Merton (BSM) | Theoretical baseline: closed-form European price |
+| Binomial-tree American pricer | Theoretical baseline that includes early exercise |
 | Direct feed-forward NN | Learn the full market price from contract and market inputs |
 | Hybrid residual NN | Learn market-price corrections to the financial benchmark |
+
+Both theoretical baselines use the same permitted inputs (`r` and a leakage-safe volatility such as `hist_vol` or lagged IV). The question is how much better a neural network does than these baselines. TSLA pays no dividends, so in theory the BSM and American prices agree for calls. For puts, BSM leaves out the early-exercise premium, and the binomial tree includes it.
 
 **Hybrid estimate = conventional model price + NN correction.**
 
@@ -84,6 +87,20 @@ All models must use comparable information sets. Same-day surface fitting is an 
 - Inspect valid price bounds and other financial consistency conditions under the stated assumptions. Selected checks do not prove global arbitrage freedom.
 - Compare direct and residual learning, alternative volatility inputs, and conventional baselines.
 - Report training/inference costs separately; match numerical benchmark accuracy when comparing runtimes.
+
+### Lagged-price experiment (no-lag vs lag)
+
+The core task estimates today's quote without seeing it, and BSM and the binomial tree never see past option prices. So the main comparison leaves lagged option prices out of the NN, and a lag version runs as a separate experiment:
+
+| Run | NN inputs | Compared with | Role |
+|---|---|---|---|
+| No-lag | Contract and market inputs only, no past option prices | BSM, binomial tree | **Main result.** Same information as the theoretical baselines. |
+| Lag | No-lag inputs + `mid_over_S_lag1` (see `features/README.md`) | Persistence baseline, no-lag NN | Extra experiment. Shows how much yesterday's market price adds. |
+
+- **Persistence baseline:** `mid_over_S_lag1 × S_today`, i.e. yesterday's price as a fraction of the stock price, scaled to today's stock price. No learning involved.
+- **Why the lag stays out of the main run:** if only the NN saw yesterday's market price, it could beat BSM and the binomial tree by copying the market rather than by pricing better. The comparison would no longer be fair.
+- **Why the persistence baseline matters:** option prices change little from day to day once the stock move is accounted for, so a lag model can look accurate while doing no more than persistence. It has to beat persistence to show it learned anything else.
+- **Same rows:** `mid_over_S_lag1` is missing when a contract has no earlier row (for example, it was outside the ATM window). Compare the lag run, the no-lag run and persistence on the rows where the lag exists, and also report the no-lag run on all rows.
 
 Expected contributions are evidence about generalization, IV information, and residual learning. A finding that a simple benchmark remains competitive is also informative. Fitting quotes does not establish a profitable strategy or uniquely correct fair value.
 
@@ -132,8 +149,9 @@ Ten-minute capture files are storage partitions, not OHLC bars. Select a managea
 ## Planned sequence
 
 - [ ] Audit daily archive fields, coverage, timestamps, and duplicates.
-- [ ] Build chronological splits and a conventional American pricing baseline.
-- [ ] Train direct and residual price networks.
+- [ ] Build chronological splits and the BSM and binomial-tree baselines.
+- [ ] Train direct and residual price networks (no-lag, the main result).
+- [ ] Run the lag experiment against the persistence baseline.
 - [ ] Compare historical-volatility and leakage-controlled IV inputs.
 - [ ] Evaluate price errors, quote-spread coverage, and financial consistency.
 - [ ] Evaluate fixed-IV delta.

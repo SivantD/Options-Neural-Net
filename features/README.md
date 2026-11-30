@@ -41,7 +41,7 @@ The cleaned DataFrame from `clean_options()`, or the saved copy at `data/cleaned
 | `moneyness` | `strike / underlying_last` | Scale-free strike. Needed because prices are not split-adjusted (see below). |
 | `log_moneyness` | `log(strike / underlying_last)` | Symmetric around 0, the usual input for pricing models |
 | `T` | `dte / 365` | Time to expiry in years, the unit pricing formulas expect |
-| `mid_over_S_lag1` | `mid / underlying_last` for the same contract (`expire_date`, `strike`, `option_type`) on its previous `quote_date` in the data | Yesterday's scale-free price, known before today's quote. NaN when the contract has no earlier row (e.g. it was outside the ATM window). |
+| `mid_over_S_lag1` | `mid / underlying_last` for the same contract (`expire_date`, `strike`, `option_type`) on its previous `quote_date` in the data | Yesterday's scale-free price, known before today's quote. NaN when the contract has no earlier row (e.g. it was outside the ATM window). Only for the lag experiment, not the main no-lag models (see the main README). |
 | `intrinsic_over_S` | `intrinsic / underlying_last` | Scale-free intrinsic value, a lower bound on the target |
 | `r` | Treasury yield for maturity `T` on `quote_date` | Risk-free rate input for the binomial pricer |
 | `hist_vol` | Trailing 60-day realized volatility on `quote_date` | Volatility input that does not come from the option prices |
