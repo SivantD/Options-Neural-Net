@@ -12,23 +12,76 @@
 ### Fitted transforms such as scaling go in the model code, after the train/test split.
 
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+DATA_DIR = Path(__file__).resolve().parents[1] / 'data'
+VOL_PATH = DATA_DIR / 'TSLA_vol.csv'      # vol_60d: 60-day realized vol through the previous day
+
+# Model columns (see features/README.md and the main README's lag experiment)
+TARGET = 'mid_over_S'
+FEATURES = ['is_call', 'moneyness', 'log_moneyness', 'T', 'intrinsic_over_S', 'r', 'hist_vol']
+LAG_FEATURES = ['mid_over_S_lag1']        # lag experiment only, not the main no-lag models
+
+# One option contract across quote dates
+CONTRACT_KEY = ['expire_date', 'strike', 'option_type']
+
 
 def build_features(clean_df):
-    """Add model features to the cleaned options DataFrame.
+    """Add model features and the scaled target to the cleaned options DataFrame.
 
-    Returns a copy of clean_df with the feature columns added. Never removes rows.
+    Returns a copy of clean_df with the TARGET, FEATURES and LAG_FEATURES columns added.
+    Never removes rows. The feature `r` is not computed here: clean_options() adds it
+    (add_risk_free_rate() in data_cleaning.py), so all models share the cleaning's rate.
     """
+    if 'r' not in clean_df.columns:
+        raise KeyError("clean_df has no 'r' column. It comes from add_risk_free_rate() in "
+                       "clean_options(); a saved parquet from before that change needs "
+                       "rebuilding: python -m features.feature_engineering --rebuild")
     df = clean_df.copy()
+    S, K = df['underlying_last'], df['strike']
+    dates = df['quote_date'].dt.normalize()
 
-    # TODO: planned features (definitions in features/README.md)
-    #   is_call, moneyness, log_moneyness, T, mid_over_S_lag1, intrinsic_over_S, r, hist_vol
-    
+    # Target (not a feature): scale-free mid price
+    df[TARGET] = df['mid'] / S
+
+    # Contract and time
+    df['is_call'] = df['option_type'].eq('call').astype(int)
+    df['moneyness'] = K / S
+    df['log_moneyness'] = np.log(K / S)
+    df['T'] = df['dte'] / 365
+    df['intrinsic_over_S'] = df['intrinsic'] / S
+
+    # Market inputs (r is already in clean_df, see the docstring)
+    df['hist_vol'] = dates.map(load_hist_vol()).to_numpy()
+
+    # Lag experiment: same contract's target on its previous quote date in the data
+    df['mid_over_S_lag1'] = lag_by_contract(df, TARGET)
 
     return df
+
+
+## -- Helpers ---------------------------------------------------------------
+def load_hist_vol():
+    """vol_60d indexed by date. Uses vol_60d only: Close is split-adjusted, unlike the option data."""
+    vol = pd.read_csv(VOL_PATH, parse_dates=['Date'])
+    return vol.set_index('Date')['vol_60d']
+
+
+def lag_by_contract(df, col):
+    """Value of col for the same contract on its previous quote date in df (NaN if none).
+
+    The previous row can be more than one trading day back if the contract was
+    filtered out in between. Works by position, so df's index doesn't matter.
+    """
+    order = np.lexsort([df['quote_date'], *[df[c] for c in reversed(CONTRACT_KEY)]])
+    ordered = df.iloc[order]
+    lagged = ordered.groupby(CONTRACT_KEY, sort=False)[col].shift(1).to_numpy()
+    out = np.empty(len(df))
+    out[order] = lagged
+    return out
 
 
 ## -- Check outputs ----------------------------------------------------------
@@ -63,7 +116,8 @@ def main():
         print("No features yet - add them in build_features().")
         return feat_df
 
-    feats = feat_df[new_cols]
+    # Also report model columns that come from clean_df (r)
+    feats = feat_df[new_cols + [c for c in FEATURES if c not in new_cols]]
     print("\n-- Summary --")
     print(feats.describe().T.to_string())
 
@@ -76,8 +130,20 @@ def main():
     problems = problems[problems.sum(axis=1) > 0]
     print(problems.to_string() if len(problems) else "No NaN or inf values in the new columns.")
 
+    # How stale is the lag? (it is the previous row for the contract, not always yesterday)
+    order = np.lexsort([feat_df['quote_date'], *[feat_df[c] for c in reversed(CONTRACT_KEY)]])
+    ordered = feat_df.iloc[order]
+    prev_date = ordered.groupby(CONTRACT_KEY, sort=False)['quote_date'].shift(1)
+    trading_days = pd.Series(np.sort(feat_df['quote_date'].unique()))
+    pos = pd.Series(trading_days.index, index=trading_days)
+    gap = (ordered['quote_date'].map(pos) - prev_date.map(pos)).dropna()
+    print("\n-- mid_over_S_lag1 --")
+    print(f"Missing (no earlier row for the contract): {feat_df['mid_over_S_lag1'].isna().mean():.1%}")
+    print(f"Of the rest, from the previous trading day: {(gap == 1).mean():.1%}  "
+          f"(max gap {int(gap.max())} trading days)")
+
     print("\n-- Sample rows --")
-    show = ["quote_date", "option_type", "underlying_last", "strike", "dte", "mid"] + new_cols
+    show = ["quote_date", "option_type", "underlying_last", "strike", "dte", "mid"] + list(feats.columns)
     print(feat_df[show].sample(5, random_state=0).to_string())
 
     return feat_df

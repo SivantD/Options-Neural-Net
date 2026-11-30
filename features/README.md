@@ -2,7 +2,14 @@
 
 This folder turns the cleaned option data from `data_cleaning/` into model inputs: the features the binomial pricer and the neural networks use, and the scaled target.
 
-**Status:** set up. `feature_engineering.py` has a `build_features()` skeleton. No features are implemented yet.
+**Status:** the planned features below are implemented in `build_features()`, along with the target `mid_over_S`. The exception is `r`, which `clean_options()` adds during cleaning; `build_features()` uses it as is. Model code should take its columns from the module constants rather than retyping them:
+
+```python
+from features.feature_engineering import TARGET, FEATURES, LAG_FEATURES
+X = feat_df[FEATURES]                  # main no-lag models
+X_lag = feat_df[FEATURES + LAG_FEATURES]  # lag experiment
+y = feat_df[TARGET]
+```
 
 ## Where it fits
 
@@ -41,22 +48,23 @@ The cleaned DataFrame from `clean_options()`, or the saved copy at `data/cleaned
 | `moneyness` | `strike / underlying_last` | Scale-free strike. Needed because prices are not split-adjusted (see below). |
 | `log_moneyness` | `log(strike / underlying_last)` | Symmetric around 0, the usual input for pricing models |
 | `T` | `dte / 365` | Time to expiry in years, the unit pricing formulas expect |
-| `mid_over_S_lag1` | `mid / underlying_last` for the same contract (`expire_date`, `strike`, `option_type`) on its previous `quote_date` in the data | Yesterday's scale-free price, known before today's quote. NaN when the contract has no earlier row (e.g. it was outside the ATM window). Only for the lag experiment, not the main no-lag models (see the main README). |
+| `mid_over_S_lag1` | `mid / underlying_last` for the same contract (`expire_date`, `strike`, `option_type`) on its previous `quote_date` in the data | Yesterday's scale-free price, known before today's quote. NaN when the contract has no earlier row (e.g. it was outside the ATM window): 19.2% of rows. Of the rest, 66.2% come from the previous trading day; the others are older, up to 115 trading days. Only for the lag experiment, not the main no-lag models (see the main README). |
 | `intrinsic_over_S` | `intrinsic / underlying_last` | Scale-free intrinsic value, a lower bound on the target |
-| `r` | Treasury yield for maturity `T` on `quote_date` | Risk-free rate input for the binomial pricer |
-| `hist_vol` | Trailing 60-day realized volatility on `quote_date` | Volatility input that does not come from the option prices |
+| `r` | **Added in cleaning** by `add_risk_free_rate()` in `data_cleaning/data_cleaning.py`, from `parquet/market_data/fed_rates.parquet`: continuously compounded Treasury yield on `quote_date`, linear in `dte` between the 1-, 3- and 6-month yields (30, 90 and 180 days), 1-month yield under 30 days | Risk-free rate input for BSM and the binomial pricer |
+| `hist_vol` | `vol_60d` from `data/TSLA_vol.csv` on `quote_date` | Volatility input that does not come from the option prices |
 
 **Target:** `mid_over_S = mid / underlying_last`. The NN predicts this; multiply by `S` to get a price back. It is not a feature: anything computed from the same row's `mid`, `bid` or `ask` leaks the target.
 
-### Possible data sources (in `data/`, not tracked by git)
+### Data sources
 
 | File | Contents | Notes |
 |---|---|---|
-| `data/fed_rates.csv` | Daily Treasury yields: `DGS1MO`, `DGS3MO`, `DGS6MO`, `DGS1`, `DGS2`, `DGS3` (2016–2023), as decimals | For `r`. Our `dte` is 7–180 days, so interpolate between 1, 3 and 6 months to match each option's `T`. Check whether the values are already converted to continuous compounding. |
-| `data/TSLA_vol.csv` | Daily `Close` and `vol_60d` (2015–2023) | For `hist_vol`. `Close` is **split-adjusted** (about $15 in 2015), unlike `underlying_last` in the option data, so use `vol_60d` but not `Close`. Check that `vol_60d` is trailing (uses only past prices). |
+| `parquet/market_data/fed_rates.parquet` (tracked by git) | Daily Treasury yields 2012–2023: raw percent (`DGS1MO`, …) and continuously compounded decimals (`DGS1MO_cc_proxy`, …) | Source of `r`, read by `add_risk_free_rate()` during cleaning. |
+| `data/fed_rates.csv` | The same yields for 2016–2023, continuously compounded, from `get_stock_div.py` | No longer used: `r` comes from the parquet above. |
+| `data/TSLA_vol.csv` | Daily `Close` and `vol_60d` (2015–2023) | For `hist_vol`. `Close` is **split-adjusted** (about $15 in 2015), unlike `underlying_last` in the option data, so use `vol_60d` but not `Close`. Checked: `vol_60d` is the annualized (√252) std of the 60 daily log returns up to the **previous** day, so it uses only past prices. |
 | `data/TSLA_stock.csv` | Daily OHLC and volume (2016–2023) | Has two extra header rows (`Ticker`, `Date`) to skip when reading. |
 
-`data/` is in `.gitignore`, so these files exist only on the machine that created them. Before relying on them, agree with the team on how they are generated, or add the script that builds them.
+`data/` is in `.gitignore`, so the CSVs exist only on the machine that created them. `get_stock_div.py` at the repo root rebuilds them (it downloads from Yahoo Finance and FRED).
 
 ## Candidate features
 
@@ -157,5 +165,5 @@ The option data is not split-adjusted. TSLA split 5-for-1 on 2020-08-31 and 3-fo
 - Which features the first model version uses (planned and candidate features are both on the table).
 - Where to get outside data for candidates: VIX, TSLA earnings dates.
 - How to use `iv`, if at all.
-- Whether `r` and `hist_vol` come from the CSVs in `data/`, and how those files are produced.
+- Whether the lag experiment should keep only lags from the previous trading day (66.2% of non-missing lags).
 - How to handle missing `volume` (6.8% of rows) if it becomes a feature.
