@@ -18,12 +18,12 @@ import numpy as np
 import pandas as pd
 
 DATA_DIR = Path(__file__).resolve().parents[1] / 'data'
-VOL_PATH = DATA_DIR / 'TSLA_vol.csv'      # vol_60d: 60-day realized vol through the previous day
-STOCK_PATH = DATA_DIR / 'TSLA_stock.csv'  # daily split-adjusted OHLC from yfinance (from 2015-09-01)
+STOCK_PATH = DATA_DIR / 'TSLA_stock.csv'  # daily split-adjusted OHLC from yfinance
+HIST_VOL_WINDOWS = (20, 60, 120)
 
 # Model columns (see features/README.md and the main README's lag experiment)
 TARGET = 'mid_over_S'
-FEATURES = ['is_call', 'moneyness', 'log_moneyness', 'T', 'intrinsic_over_S', 'r', 'hist_vol']
+FEATURES = ['is_call', 'moneyness', 'log_moneyness', 'T', 'intrinsic_over_S', 'r', 'hist_vol_20', 'hist_vol_60', 'hist_vol_120']
 LAG_FEATURES = ['mid_over_S_lag1']        # lag experiment only, not the main no-lag models
 # Built but not yet chosen for a model (candidate features in features/README.md)
 CANDIDATE_FEATURES = ['discount', 'fwd_log_moneyness', 'term_spread',
@@ -32,7 +32,6 @@ CANDIDATE_FEATURES = ['discount', 'fwd_log_moneyness', 'term_spread',
 
 # One option contract across quote dates
 CONTRACT_KEY = ['expire_date', 'strike', 'option_type']
-
 
 def build_features(clean_df):
     """Add model features and the scaled target to the cleaned options DataFrame.
@@ -61,7 +60,12 @@ def build_features(clean_df):
     df['intrinsic_over_S'] = df['intrinsic'] / S
 
     # Market inputs (r is already in clean_df, see the docstring)
-    df['hist_vol'] = dates.map(load_hist_vol()).to_numpy()
+    close = load_close()
+    hist_vols = historical_volatility(close)
+    for col in hist_vols.columns:
+        df[col] = dates.map(hist_vols[col]).to_numpy()
+    # Compatibility for existing BSM/binomial code: hist_vol remains the 60-day input.
+    df['hist_vol'] = df['hist_vol_60']
 
     # Rates and forward price. TSLA pays no dividends, so the forward is S * exp(r T).
     df['discount'] = np.exp(-df['r'] * df['T'])
@@ -71,8 +75,8 @@ def build_features(clean_df):
 
     # Stock history: trailing windows ending on quote_date. The same-day close is the
     # price in underlying_last, so it is known at quote time (unlike future closes).
-    # Note hist_vol (vol_60d) instead ends the day before.
-    history = stock_history_features(load_close())
+    # All hist_vol_* windows instead end the previous trading day.
+    history = stock_history_features(close)
     for col in history.columns:
         df[col] = dates.map(history[col]).to_numpy()
     df['vol_scaled_moneyness'] = df['log_moneyness'] / (df['hist_vol'] * np.sqrt(df['T']))
@@ -99,7 +103,14 @@ def load_close():
     underlying_last is not, so its returns would show -80% and -67% on the split dates."""
     stock = pd.read_csv(STOCK_PATH, skiprows=[1, 2], usecols=['Price', 'Close'],  # rows 1-2: yfinance
                         parse_dates=['Price'])                                     # Ticker/Date headers
-    return stock.rename(columns={'Price': 'Date'}).set_index('Date')['Close']
+    close = stock.rename(columns={'Price': 'Date'}).set_index('Date')['Close']
+    close.index = close.index.normalize()
+    close = close.sort_index()
+    if close.index.has_duplicates or close.index.isna().any():
+        raise ValueError('Stock CSV must have exactly one valid row per trading date')
+    if not np.isfinite(close).all() or (close <= 0).any():
+        raise ValueError('Stock closes must be finite and positive')
+    return close
 
 
 def stock_history_features(close):
@@ -118,10 +129,27 @@ def stock_history_features(close):
     return out
 
 
-def load_hist_vol():
-    """vol_60d indexed by date. Uses vol_60d only: Close is split-adjusted, unlike the option data."""
-    vol = pd.read_csv(VOL_PATH, parse_dates=['Date'])
-    return vol.set_index('Date')['vol_60d']
+def historical_volatility(close):
+    """Annualized stock-return volatility, ending the previous trading day.
+
+    Full windows are required; insufficient stock history stays NaN. Compute on
+    daily split-adjusted closes, never on repeated option rows.
+    """
+    close = close.sort_index()
+    daily = np.log(close).diff()
+    return pd.DataFrame({
+        f'hist_vol_{window}': (
+            daily.rolling(window, min_periods=window).std() * np.sqrt(252)
+        ).shift(1)
+        for window in HIST_VOL_WINDOWS
+    })
+
+
+def load_hist_vol(window=60):
+    """Compatibility helper: one historical-volatility series indexed by date."""
+    if window not in HIST_VOL_WINDOWS:
+        raise ValueError(f'window must be one of {HIST_VOL_WINDOWS}')
+    return historical_volatility(load_close())[f'hist_vol_{window}']
 
 
 def lag_by_contract(df, col):
@@ -136,7 +164,6 @@ def lag_by_contract(df, col):
     out = np.empty(len(df))
     out[order] = lagged
     return out
-
 
 ## -- Check outputs ----------------------------------------------------------
 def load_clean_df(ticker="tsla", rebuild=False):
@@ -153,7 +180,6 @@ def load_clean_df(ticker="tsla", rebuild=False):
     clean_df = clean_options(read_db(ticker))
     save_clean_data(clean_df, ticker)
     return clean_df
-
 
 def main():
     clean_df = load_clean_df(rebuild="--rebuild" in sys.argv)
