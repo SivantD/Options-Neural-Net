@@ -52,7 +52,8 @@ The cleaned DataFrame from `clean_options()`, or the saved copy at `data/cleaned
 | `mid_over_S_lag1` | `mid / underlying_last` for the same contract (`expire_date`, `strike`, `option_type`) on its previous `quote_date` in the data | Yesterday's scale-free price, known before today's quote. NaN when the contract has no earlier row (e.g. it was outside the ATM window): 19.2% of rows. Of the rest, 66.2% come from the previous trading day; the others are older, up to 115 trading days. Only for the lag experiment, not the main no-lag models (see the main README). |
 | `intrinsic_over_S` | `intrinsic / underlying_last` | Scale-free intrinsic value, a lower bound on the target |
 | `r` | **Added in cleaning** by `add_risk_free_rate()` in `data_cleaning/data_cleaning.py`, from `parquet/market_data/fed_rates.parquet`: continuously compounded Treasury yield on `quote_date`, linear in `dte` between the 1-, 3- and 6-month yields (30, 90 and 180 days), 1-month yield under 30 days | Risk-free rate input for BSM and the binomial pricer |
-| `hist_vol` | `vol_60d` from `data/TSLA_vol.csv` on `quote_date` | Volatility input that does not come from the option prices |
+| `hist_vol_20`, `hist_vol_60`, `hist_vol_120` | Annualized rolling standard deviation of 20, 60, or 120 daily log returns from split-adjusted stock closes, shifted by one trading day | Historical volatility inputs, excluding the quote day return |
+| `hist_vol` | Alias of `hist_vol_60` | Compatibility with existing binomial and BSM code |
 
 **Target:** `mid_over_S = mid / underlying_last`. The NN predicts this; multiply by `S` to get a price back. It is not a feature: anything computed from the same row's `mid`, `bid` or `ask` leaks the target.
 
@@ -62,10 +63,10 @@ The cleaned DataFrame from `clean_options()`, or the saved copy at `data/cleaned
 |---|---|---|
 | `parquet/market_data/fed_rates.parquet` (tracked by git) | Daily Treasury yields 2012–2023: raw percent (`DGS1MO`, …) and continuously compounded decimals (`DGS1MO_cc_proxy`, …) | Source of `r`, read by `add_risk_free_rate()` during cleaning. |
 | `data/fed_rates.csv` | The same yields for 2016–2023, continuously compounded, from `get_stock_div.py` | No longer used: `r` comes from the parquet above. |
-| `data/TSLA_vol.csv` | Daily `Close` and `vol_60d` (2015–2023) | For `hist_vol`. `Close` is **split-adjusted** (about $15 in 2015), unlike `underlying_last` in the option data, so use `vol_60d` but not `Close`. Checked: `vol_60d` is the annualized (√252) std of the 60 daily log returns up to the **previous** day, so it uses only past prices. |
-| `data/TSLA_stock.csv` | Daily OHLC and volume (2016–2023) | Has two extra header rows (`Ticker`, `Date`) to skip when reading. |
+| `data/TSLA_vol.csv` | Legacy daily `Close` and `vol_60d` export | No longer read by feature engineering; historical volatility is computed from the stock CSV. |
+| `data/TSLA_stock.csv` | Daily split-adjusted OHLC and volume | Source for historical volatility and stock-history features. Has two extra header rows (`Ticker`, `Date`) to skip when reading. |
 
-`data/` is in `.gitignore`, so the CSVs exist only on the machine that created them. `get_stock_div.py` at the repo root rebuilds them (it downloads from Yahoo Finance and FRED).
+`data/` is in `.gitignore`, so the CSVs exist only on the machine that created them. `build_raw/get_stock_div.py` rebuilds them (it downloads from Yahoo Finance and FRED).
 
 ## Candidate features
 
@@ -174,3 +175,23 @@ The option data is not split-adjusted. TSLA split 5-for-1 on 2020-08-31 and 3-fo
 - Whether `iv_lag1` moves from `CANDIDATE_FEATURES` into `LAG_FEATURES` for the NN lag experiment (the binomial tree already uses it). Same-day `iv` stays a diagnostic only.
 - Whether the lag experiment should keep only lags from the previous trading day (66.2% of non-missing lags; applies to both `mid_over_S_lag1` and `iv_lag1`).
 - How to handle missing `volume` (6.8% of rows) if it becomes a feature.
+
+## Historical volatility windows
+
+`build_features()` computes `hist_vol_20`, `hist_vol_60`, and `hist_vol_120`
+directly from `data/TSLA_stock.csv`; `data/TSLA_vol.csv` is no longer required.
+The CSV must contain daily split-adjusted closes. Each annualized sample standard
+deviation uses a full window of stock log returns and is shifted by one trading
+day before being matched to option quote dates. All options on a date share its
+volatility values; no option rows are dropped. Missing dates or insufficient
+history remain NaN, and are reported by the feature-check command.
+
+The current `FEATURES` list contains all three windows. For single-window model
+comparisons, select one `hist_vol_*` column plus the six non-volatility inputs;
+choose the window on validation dates. `hist_vol` remains a 60-day alias and
+`vol_scaled_moneyness` continues to use that alias.
+
+The 120-day input needs at least 121 earlier stock closes. The existing download
+start of 2015-09-01 is too late to fill this feature for the first January 2016
+option dates; download earlier stock history (for example, from 2015-01-01) if
+those rows must be used. Do not backfill missing volatility from future dates.
