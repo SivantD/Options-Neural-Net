@@ -55,11 +55,14 @@ VAL_END = pd.Timestamp('2021-12-31')
 SPLITS = ('train', 'val', 'test')
 
 ## -- Experiments --------------------------------------------------------------
-# no_lag: the main result, same information as the BSM and binomial baselines.
-# lag:    adds the contract's previous price; only rows where the lag exists.
+# no_lag:  the main result, same information as the BSM and binomial baselines.
+# lag:     adds the contract's previous price; only rows where the lag exists.
+# iv_lag1: adds the contract's previous IV (not its previous price); only rows where
+#          iv_lag1 exists. Same definition as in winston_nn/mlp.py.
 EXPERIMENTS = {
     'no_lag': FEATURES,
     'lag': FEATURES + LAG_FEATURES,
+    'iv_lag1': FEATURES + ['iv_lag1'],
 }
 
 
@@ -82,7 +85,8 @@ def split_data(df):
 
 
 def experiment_rows(df, experiment):
-    """Rows usable in an experiment: for 'lag', only rows where every lag feature exists."""
+    """Rows usable in an experiment: only rows where every feature it uses exists
+    (for 'lag' and 'iv_lag1', the lag must exist)."""
     cols = EXPERIMENTS[experiment]
     return df.dropna(subset=cols)
 

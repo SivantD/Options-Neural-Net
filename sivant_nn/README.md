@@ -13,7 +13,8 @@ This README is the working reference for the folder: what is built, what was dec
 | Encoders and output heads | `models.py` | ✅ CNN encoder + direct head done, tested (LSTM encoder, vol head planned) |
 | Optuna tuning | `tuning.py` | ✅ done, tested (CNN search space) |
 | Differentiable pricer for the vol head | `pricing_torch.py` | planned |
-| 1D-CNN notebook | `sivant_1d_cnn.ipynb` | ✅ built, all cells tested with tiny settings; full tuning run not done yet |
+| 1D-CNN notebook, historical vol (`no_lag`) | `sivant_1d_cnn_hist_vol.ipynb` | ✅ tuned (75 trials) and tested. ⚠️ Tuned with the old 7 features; see Open items |
+| 1D-CNN notebook, lagged IV (`iv_lag1`) | `sivant_1d_cnn_lag_iv.ipynb` | ✅ built, all cells tested with tiny settings; full tuning run not done yet |
 | LSTM/GRU notebook | `sivant_lstm.ipynb` | planned |
 | Vol-output notebook | `sivant_vol_output.ipynb` | planned |
 
@@ -49,6 +50,7 @@ All three share one design: an **encoder** reads the stock-history sequence and 
 | Framework | PyTorch | The vol head needs a pricer that gradients pass through; simplest in PyTorch |
 | Notebooks | One per model, start to finish | Three separate models; shared code lives in `.py` files here |
 | Data, split, features, scoring | From `common/nn_common.py` | Same rows, dates and metrics as Winston's MLP and the baselines |
+| Experiments | `no_lag` (shared `FEATURES`), `iv_lag1` (`FEATURES` + `iv_lag1`, rows where it exists; same definition as Winston's lagged-IV MLP), `lag` (`FEATURES` + `mid_over_S_lag1`, not used yet) | `iv_lag1` gives the market's own recent volatility estimate without leaking today's price |
 | Split | train 2016–2020, val 2021, test 2022–2023 | Set in `common/nn_common.py` (`TRAIN_END`, `VAL_END`) |
 | Tuning | Optuna, **75 trials per model** | Same budget for every model, so comparisons reflect architecture, not effort |
 | Tuning metric | Validation MAE of `mid_over_S` | Scale-free; dollar MAE is dominated by expensive 2021 options |
@@ -246,6 +248,8 @@ data = sd.build_datasets(train, val, test, experiment='no_lag', window=60, chann
 | Predictions | `data/predictions/<model>_<split>.parquet` via `nc.save_predictions()` | no (`data/` is ignored) |
 
 ## Open items
+
+- **`hist_vol` CNN was tuned on old features.** Its study (`cnn_no_lag_ret`) ran with the earlier 7 features (`hist_vol`); `FEATURES` now has `hist_vol_20/60/120` (9 features, and `hist_vol_120` is missing on 1,713 early-2016 rows, which are dropped). The saved final run and any re-run use the new features with the old tuned settings. Re-tune under a new study name to make them consistent.
 
 - Minimum σ (and its starting value, ~0.55) for the vol head.
 - Black-Scholes vs a PyTorch binomial tree inside the vol head: start with Black-Scholes; switch if put errors are clearly worse than call errors.
