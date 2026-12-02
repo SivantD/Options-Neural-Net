@@ -8,3 +8,6 @@ __pycache__/
 baseline models/results/
 *.ddb
 *.ddb.wal
+
+# Saved model runs and Optuna studies (sivant_nn/train_utils.py)
+sivant_nn/runs/

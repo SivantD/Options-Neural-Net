@@ -9,8 +9,8 @@ This README is the working reference for the folder: what is built, what was dec
 | Part | File | Status |
 |---|---|---|
 | Stock-history sequences and datasets | `seq_data.py` | ✅ done, tested |
-| Training loop, early stopping, save/load | `train_utils.py` | ⏳ next |
-| Encoders and output heads | `models.py` | planned |
+| Training loop, early stopping, save/load | `train_utils.py` | ✅ done, tested |
+| Encoders and output heads | `models.py` | ⏳ next |
 | Optuna tuning | `tuning.py` | planned |
 | Differentiable pricer for the vol head | `pricing_torch.py` | planned |
 | 1D-CNN notebook | `sivant_1d_cnn.ipynb` | started (empty) |
@@ -99,6 +99,45 @@ One number per trading day, from split-adjusted prices in `data/TSLA_stock.csv` 
 ### Checks
 `check_windows(df, window)` asserts that every quote date is a stock trading day, every quote date has a full window, and the raw `ret` windows reproduce the `rv_20d` feature (max gap 1.4e-07), which confirms each window ends on the right day.
 
+## Training: `train_utils.py`
+
+### Model interface
+Any `torch.nn.Module` with `forward(seq, static, pricer) -> (batch,)` predicted `mid_over_S`. Direct heads ignore `pricer`; the vol head uses it.
+
+### Functions
+
+| Function | What it does |
+|---|---|
+| `get_device(prefer=None)` | `cuda`, else Apple GPU `mps`, else `cpu`; `prefer` forces one |
+| `train(model, data, config, trial=None)` | AdamW; loss on `mid_over_S`; val MAE after every epoch; early stopping that restores the best epoch's weights; lr halved on plateaus; gradient clipping. With an Optuna `trial`, reports val MAE each epoch and raises `TrialPruned` when Optuna stops it. Returns a `TrainResult` (best val MAE, best epoch, history table). |
+| `predict(model, ds)` | NumPy predictions in the order of `ds.rows`, for `nc.score()` / `nc.save_predictions()` |
+| `predict_ensemble(models, ds)` | Average prediction of several models (the seeds of a final fit) |
+| `fit_final(build_fn, data, config, seeds)` | Option A final fit: trains the chosen settings once per seed, prints the mean and spread of val MAE |
+| `save_run(name, model, data, config, result)` | Writes `runs/<name>/`: `model.pt`, `run.json` (settings, data settings, split dates, result), `history.csv`, both scalers |
+| `load_run(name, build_fn)` | Rebuilds the model with `build_fn(config)` and loads the weights |
+
+### Settings (`DEFAULTS`)
+A config only lists what it changes; unknown keys are ignored, so one dict can hold model, data and training settings.
+
+| Setting | Default | Notes |
+|---|---|---|
+| `lr`, `weight_decay` | 1e-3, 1e-5 | AdamW |
+| `batch_size` | 512 | |
+| `max_epochs`, `patience`, `min_delta` | 100, 10, 0 | Early stopping on val MAE |
+| `lr_factor`, `lr_patience` | 0.5, 4 | ReduceLROnPlateau on val MAE (`lr_patience=0` turns it off) |
+| `loss`, `huber_delta` | `'mse'`, 1.0 | Loss is computed in **percent of S** (error × 100), so `huber_delta=1` means 1% of S |
+| `grad_clip` | 1.0 | Max gradient norm (0 = off) |
+| `seed` | 42 | Batch order; call `nc.set_seed()` before building the model for repeatable starting weights |
+| `device` | None | None = `get_device()` |
+
+**Selection metric.** Early stopping, the lr schedule, Optuna and `TrainResult.best_val_mae` all use plain **val MAE of `mid_over_S`**, the tuning metric. The training loss (MSE or Huber) is only what the optimizer minimizes.
+
+### Notes from testing
+- Datasets are moved to the device once (`DeviceData`), so batches never copy from the CPU.
+- Same seed gives exactly the same result (checked on CPU).
+- **CPU vs Apple GPU:** for a tiny placeholder model the CPU was ~6× faster per epoch (0.06 s vs 0.39 s). Small models don't benefit from the GPU. Re-measure with the real CNN before choosing the device for tuning.
+- Optuna pruning works with `MedianPruner` (2 of 6 test trials stopped early).
+
 ## Workflow in each notebook
 
 ```python
@@ -147,7 +186,7 @@ data = sd.build_datasets(train, val, test, experiment='no_lag', window=60, chann
 
 | What | Where | In git? |
 |---|---|---|
-| Trained runs (weights, scalers, settings, training history) | `sivant_nn/runs/<name>/` | no (planned to be ignored) |
+| Trained runs (weights, scalers, settings, training history) | `sivant_nn/runs/<name>/` | no (in `.gitignore`) |
 | Optuna studies | `sivant_nn/runs/` (SQLite) | no |
 | Predictions | `data/predictions/<model>_<split>.parquet` via `nc.save_predictions()` | no (`data/` is ignored) |
 
@@ -157,4 +196,4 @@ data = sd.build_datasets(train, val, test, experiment='no_lag', window=60, chann
 - Black-Scholes vs a PyTorch binomial tree inside the vol head: start with Black-Scholes; switch if put errors are clearly worse than call errors.
 - Loss: MSE vs Huber on `mid_over_S` (make it a setting and compare).
 - Which stock channels to use: start with `ret`, try adding `range`.
-- Add `sivant_nn/runs/` to `.gitignore` once runs are saved there.
+- Device for tuning (CPU vs `mps`): decide after timing the real CNN.
