@@ -9,7 +9,7 @@ from pathlib import Path
 import pandas as pd
 from blackscholes import BlackScholesCall, BlackScholesPut
 
-def bsm_price(row):
+def bsm_price_civ(row):
     """Return the European BSM price and Greeks using quoted IV."""
     if row['option_type'] == 'call':
         pricer = BlackScholesCall
@@ -68,3 +68,7 @@ def summary(df):
 
     print('\nCall and put comparison:')
     print(pd.DataFrame(summary).to_string())
+    
+    print(df[['quote_date', 'option_type', 'strike', 'dte', 'mid', 'bsm_price', 'bsm_error']].head(10))
+    print('MAE:', df['bsm_error'].abs().mean())
+    print('RMSE:', (df['bsm_error'] ** 2).mean() ** 0.5)

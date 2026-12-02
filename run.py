@@ -1,7 +1,7 @@
 from build_database.read_raw import save_parq, read_db
 from data_cleaning.data_cleaning import clean_options, save_clean_data
 from features.feature_engineering import build_features, TARGET, FEATURES
-from model.BSM import bsm_price, summary
+from model.BSM import bsm_price_civ, summary
 from model.binomial_tree import run_binomial
 
 # Binomial tree settings: N tree steps, and rows to price (None = all rows,
@@ -24,14 +24,10 @@ def main():
     print(f'target: {TARGET}  features: {FEATURES}')
 
     # BSM model using inputs: (underlying_last, strike, T, r, iv, is_call)
-    results = clean_df.apply(bsm_price, axis=1)
+    results = clean_df.apply(bsm_price_civ, axis=1)
     clean_df[results.columns] = results
     clean_df['bsm_error'] = clean_df['bsm_price'] - clean_df['mid']
 
-    print(clean_df[['quote_date', 'option_type', 'strike', 'dte', 'mid', 'bsm_price', 'bsm_error']].head(10))
-    print(clean_df[['bsm_delta', 'bsm_gamma', 'bsm_vega', 'bsm_theta', 'bsm_rho', 'bsm_charm']].head(10))
-    print('MAE:', clean_df['bsm_error'].abs().mean())
-    print('RMSE:', (clean_df['bsm_error'] ** 2).mean() ** 0.5)
     # summary 
     summary(clean_df)
 

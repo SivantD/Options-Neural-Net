@@ -233,9 +233,13 @@ def main():
     tsla_df = read_db("tsla")
     clean_df = clean_options(tsla_df)
     save_clean_data(clean_df, "tsla")
+
+    pd.set_option('display.width', 160)
+    pd.set_option('display.max_columns', 8)
+    pd.set_option('display.precision', 4)
+
     print(clean_df.describe())
     return clean_df
-
 
 if __name__ == "__main__":
     main()
