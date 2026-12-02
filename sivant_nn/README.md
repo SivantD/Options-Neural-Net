@@ -10,8 +10,8 @@ This README is the working reference for the folder: what is built, what was dec
 |---|---|---|
 | Stock-history sequences and datasets | `seq_data.py` | ✅ done, tested |
 | Training loop, early stopping, save/load | `train_utils.py` | ✅ done, tested |
-| Encoders and output heads | `models.py` | ⏳ next |
-| Optuna tuning | `tuning.py` | planned |
+| Encoders and output heads | `models.py` | ✅ CNN encoder + direct head done, tested (LSTM encoder, vol head planned) |
+| Optuna tuning | `tuning.py` | ⏳ next |
 | Differentiable pricer for the vol head | `pricing_torch.py` | planned |
 | 1D-CNN notebook | `sivant_1d_cnn.ipynb` | started (empty) |
 | LSTM/GRU notebook | `sivant_lstm.ipynb` | planned |
@@ -135,8 +135,40 @@ A config only lists what it changes; unknown keys are ignored, so one dict can h
 ### Notes from testing
 - Datasets are moved to the device once (`DeviceData`), so batches never copy from the CPU.
 - Same seed gives exactly the same result (checked on CPU).
-- **CPU vs Apple GPU:** for a tiny placeholder model the CPU was ~6× faster per epoch (0.06 s vs 0.39 s). Small models don't benefit from the GPU. Re-measure with the real CNN before choosing the device for tuning.
+- **CPU vs Apple GPU:** for a tiny placeholder MLP the CPU was faster (0.06 s vs 0.39 s per epoch), but for the real CNN the Apple GPU (`mps`) is ~17× faster (see Models). Keep the default `device=None`, which picks `mps`.
 - Optuna pruning works with `MedianPruner` (2 of 6 test trials stopped early).
+
+## Models: `models.py`
+
+`build(config)` returns a fresh, untrained `OptionNet(encoder, head)`; it is the `build_fn` for `train_utils.fit_final`, `load_run` and tuning. The config must include the input sizes: `{**models.data_dims(data), ...}`. Unknown keys (training settings) are ignored.
+
+| Part | What it does |
+|---|---|
+| `CNNEncoder` | Stack of `CausalConvBlock`s with dilation 1, 2, 4, ... then pooling over time. Input `(batch, window, channels)` → `(batch, out_dim)`. |
+| `CausalConvBlock` | Left-padded (causal) dilated `Conv1d` + activation + dropout, with a residual connection (1×1 conv when channel counts differ). The output at day t uses only days ≤ t. |
+| `DirectHead` | MLP on `[encoder summary, static features]` → `mid_over_S`. Ignores `pricer`. |
+| `OptionNet` | Encoder + head with the `forward(seq, static, pricer)` interface. |
+| `count_parameters(model)` | Trainable parameter count. |
+
+### Settings (`MODEL_DEFAULTS`)
+
+| Setting | Default | Notes |
+|---|---|---|
+| `encoder`, `head` | `'cnn'`, `'direct'` | `'lstm'` and `'vol'` planned |
+| `activation`, `dropout` | `'gelu'`, 0.1 | Shared by encoder and head |
+| `filters` | 16 | Channels per conv layer |
+| `conv_layers` | 3 | Layer i has dilation 2^i |
+| `kernel_size` | 3 | |
+| `pool` | `'avg'` | `'avg'` (mean over the window), `'last'` (last day only) or `'both'` (concatenated) |
+| `head_size`, `head_layers` | 32, 1 | Hidden units and layers in the head |
+
+**Receptive field** = 1 + Σ (kernel_size − 1) · 2^i: how many days one conv output sees. Defaults: 15 days; 4 layers × kernel 5: 61 days. With `pool='avg'` the model still uses the whole window (it averages features from every day); with `pool='last'` it only sees the last receptive field.
+
+### Notes from testing
+- Causality verified: changing day t leaves the conv features of all earlier days unchanged.
+- Sizes: 793 parameters (2 layers × 8 filters) to 24,545 (4 layers × 32 filters × kernel 5, `pool='both'`, 2 × 64 head). Defaults: 2,465.
+- **Speed (training set, 114,827 rows):** defaults 16.3 s/epoch on CPU vs **0.97 s on `mps`**; largest search setting with batch 256: 30.7 s vs **1.8 s**. Tune on `mps`.
+- First run with defaults (not tuned, window 60, `ret` only): best val MAE 0.00808 × S at epoch 3, stopped at epoch 11. Val dollar MAE $6.61 (placeholder MLP: 0.0084–0.0089 × S). Validation stops improving after a few epochs, so overfitting control (dropout, weight decay, smaller models) matters in tuning.
 
 ## Workflow in each notebook
 
