@@ -11,9 +11,9 @@ This README is the working reference for the folder: what is built, what was dec
 | Stock-history sequences and datasets | `seq_data.py` | ✅ done, tested |
 | Training loop, early stopping, save/load | `train_utils.py` | ✅ done, tested |
 | Encoders and output heads | `models.py` | ✅ CNN encoder + direct head done, tested (LSTM encoder, vol head planned) |
-| Optuna tuning | `tuning.py` | ⏳ next |
+| Optuna tuning | `tuning.py` | ✅ done, tested (CNN search space) |
 | Differentiable pricer for the vol head | `pricing_torch.py` | planned |
-| 1D-CNN notebook | `sivant_1d_cnn.ipynb` | started (empty) |
+| 1D-CNN notebook | `sivant_1d_cnn.ipynb` | ⏳ next |
 | LSTM/GRU notebook | `sivant_lstm.ipynb` | planned |
 | Vol-output notebook | `sivant_vol_output.ipynb` | planned |
 
@@ -169,6 +169,28 @@ A config only lists what it changes; unknown keys are ignored, so one dict can h
 - Sizes: 793 parameters (2 layers × 8 filters) to 24,545 (4 layers × 32 filters × kernel 5, `pool='both'`, 2 × 64 head). Defaults: 2,465.
 - **Speed (training set, 114,827 rows):** defaults 16.3 s/epoch on CPU vs **0.97 s on `mps`**; largest search setting with batch 256: 30.7 s vs **1.8 s**. Tune on `mps`.
 - First run with defaults (not tuned, window 60, `ret` only): best val MAE 0.00808 × S at epoch 3, stopped at epoch 11. Val dollar MAE $6.61 (placeholder MLP: 0.0084–0.0089 × S). Validation stops improving after a few epochs, so overfitting control (dropout, weight decay, smaller models) matters in tuning.
+
+## Tuning: `tuning.py`
+
+Each trial: Optuna suggests settings → `models.build()` → `train_utils.train(..., trial=trial)` on 2016–2020 with early stopping on 2021 → the best val MAE of `mid_over_S` is the trial's score. The test set is never used.
+
+| Function | What it does |
+|---|---|
+| `tune(model_type, experiment, channels, n_trials=75, base_config=None)` | Runs or **resumes** a study until it has `n_trials` finished trials (completed + pruned; failed trials don't count). Prints one line per trial. Returns the Optuna study. |
+| `best_config(study)` | Full config of the best trial (fixed + tuned + data settings), ready for `fit_final(models.build, data, config)` |
+| `trials_table(study)` | One row per trial, best first: val MAE, state, settings, seconds, epochs, parameter count |
+| `load_study(name)` | Reloads a saved study |
+| `SEARCH_SPACES` | `'cnn'` → `suggest_cnn` (the LSTM search space will be added here) |
+
+**Setup:**
+- **Sampler:** TPE (Optuna's default; picks new settings based on earlier trials), seeded with `seed + trials so far`. A fresh study is repeatable, and a resumed one draws new settings. (Without the offset, a resumed study repeated its first trials' settings exactly; caught in testing.)
+- **Pruner:** `MedianPruner`: from trial 11 on, after epoch 5, a trial is stopped when its val MAE is worse than the median of earlier trials at the same epoch.
+- **Fixed per trial** (`TRIAL_DEFAULTS`): `max_epochs=100`, `patience=10`; `base_config` adds more (e.g. `{'loss': 'huber'}`).
+- **Datasets** are built once per window length and reused across trials.
+- **Storage:** `runs/optuna.db` (SQLite). Study names are `<model>_<experiment>_<channels>`, e.g. `cnn_no_lag_ret`.
+- **Failed trials:** a trial whose loss becomes NaN/inf is marked FAIL instead of stopping the study.
+
+**Tested:** run, resume (new settings on resume), reload, and `best_config()` reproduces the best trial's val MAE exactly when retrained with the same seed.
 
 ## Workflow in each notebook
 
