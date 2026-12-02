@@ -120,9 +120,10 @@ def _predict_device(model, dd, batch_size=8192):
 
 
 @torch.no_grad()
-def _val_mae(model, dd):
-    """MAE of mid_over_S on a DeviceData: the tuning and early-stopping metric."""
-    return (_predict_device(model, dd) - dd.target).abs().mean().item()
+def _val_metrics(model, dd):
+    """(MAE, RMSE) of mid_over_S on a DeviceData. MAE is the tuning and early-stopping metric."""
+    err = _predict_device(model, dd) - dd.target
+    return err.abs().mean().item(), err.pow(2).mean().sqrt().item()
 
 
 ## -- Training ------------------------------------------------------------------------
@@ -188,11 +189,16 @@ def train(model, data, config=None, trial=None, verbose=True):
             total += loss.item() * len(target)
             n += len(target)
 
-        val_mae = _val_mae(model, val_dd)
+        val_mae, val_rmse = _val_metrics(model, val_dd)
         lr = optimizer.param_groups[0]['lr']
         if scheduler is not None:
             scheduler.step(val_mae)
-        history.append({'epoch': epoch, 'train_loss': total / n, 'val_mae': val_mae,
+        # train_rmse comes free from the MSE loss (in mid_over_S units). It averages over
+        # the epoch while the weights change and dropout is on, so it runs slightly high.
+        # With the Huber loss it isn't available (NaN).
+        train_rmse = math.sqrt(total / n) / LOSS_SCALE if cfg['loss'] == 'mse' else float('nan')
+        history.append({'epoch': epoch, 'train_loss': total / n, 'train_rmse': train_rmse,
+                        'val_mae': val_mae, 'val_rmse': val_rmse,
                         'lr': lr, 'seconds': time.perf_counter() - t0})
 
         improved = val_mae < best_mae - cfg['min_delta']
@@ -261,9 +267,10 @@ def fit_final(build_fn, data, config, seeds=(0, 1, 2), verbose=False):
 
 ## -- Comparing models ----------------------------------------------------------------
 DTE_BINS = (0, 14, 30, 60, 180)   # days to expiry buckets for compare()
+WITHIN_DOLLARS = 1.0              # tolerance for compare()'s within_$ column
 
 
-def compare(rows, preds, dte_bins=DTE_BINS):
+def compare(rows, preds, dte_bins=DTE_BINS, within_dollars=WITHIN_DOLLARS):
     """
     Compare several models' predictions on the same rows.
 
@@ -274,6 +281,7 @@ def compare(rows, preds, dte_bins=DTE_BINS):
            are scored on identical rows.
     Returns {'overall', 'by_type', 'by_dte'} DataFrames, one row per model:
         overall: n, MAE of mid_over_S, mean error / MAE / RMSE in $, share inside bid-ask
+                 (bid <= price <= ask), share within `within_dollars` of the mid (within_$1)
         by_type: MAE in $ for calls and puts
         by_dte:  MAE in $ per days-to-expiry bucket
     """
@@ -294,6 +302,7 @@ def compare(rows, preds, dte_bins=DTE_BINS):
             'MAE_$': err.abs().mean(),
             'RMSE_$': np.sqrt((err ** 2).mean()),
             'within_spread': price.between(rows['bid'], rows['ask']).mean(),
+            f'within_${within_dollars:g}': (err.abs() <= within_dollars).mean(),
         }
         by_type[name] = err.abs().groupby(rows['option_type']).mean()
         by_dte[name] = err.abs().groupby(dte_bucket, observed=True).mean()

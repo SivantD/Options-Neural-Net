@@ -149,16 +149,17 @@ def to_price(df, pred_over_S):
     return pd.Series(np.asarray(pred_over_S, dtype=float), index=df.index) * df['underlying_last']
 
 
-def score(df, pred_over_S, name='model'):
+def score(df, pred_over_S, name='model', within_dollars=1.0):
     """
     Score predictions of mid_over_S against the market on df's rows.
 
     Prints and returns the same table as the baselines (MAE, RMSE, within bid-ask
-    spread, split into calls / puts / all), so every model is reported the same way.
+    spread, within $1 of the mid, split into calls / puts / all), so every model is
+    reported the same way. within_dollars changes the $1 tolerance.
     """
     from model.binomial_tree import evaluate
     scored = df[['option_type', 'mid', 'bid', 'ask']].assign(pred_price=to_price(df, pred_over_S))
-    return evaluate(scored, 'pred_price', title=name)
+    return evaluate(scored, 'pred_price', title=name, within_dollars=within_dollars)
 
 
 def add_baselines(df, workers=None, N=500):

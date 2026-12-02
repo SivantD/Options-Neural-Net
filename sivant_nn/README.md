@@ -53,7 +53,7 @@ All three share one design: an **encoder** reads the stock-history sequence and 
 | Tuning | Optuna, **75 trials per model** | Same budget for every model, so comparisons reflect architecture, not effort |
 | Tuning metric | Validation MAE of `mid_over_S` | Scale-free; dollar MAE is dominated by expensive 2021 options |
 | Final fit | **Option A**: retrain on 2016–2020, early stopping on 2021 | Every model (and the baselines) fitted on the same data |
-| Seeds | Final model trained with several seeds (3–5), averaged / spread reported | One seed can be lucky |
+| Seeds | **One seed (42) for now**, the same seed as tuning, so the final fit reproduces the best trial | Keeps the results simple to explain. Caveat: in the first CNN run, seeds 0/1/2 scored val MAE 0.0075–0.0077 vs 0.0065 for seed 42, so a single seed's score can be optimistic. `fit_final` / `predict_ensemble` remain available for multiple seeds. |
 | Window lengths to tune | **20, 40, 60, 85** trading days | 85 is the maximum (see below) |
 
 ## Data: `seq_data.py`
@@ -109,11 +109,11 @@ Any `torch.nn.Module` with `forward(seq, static, pricer) -> (batch,)` predicted 
 | Function | What it does |
 |---|---|
 | `get_device(prefer=None)` | `cuda`, else Apple GPU `mps`, else `cpu`; `prefer` forces one |
-| `train(model, data, config, trial=None)` | AdamW; loss on `mid_over_S`; val MAE after every epoch; early stopping that restores the best epoch's weights; lr halved on plateaus; gradient clipping. With an Optuna `trial`, reports val MAE each epoch and raises `TrialPruned` when Optuna stops it. Returns a `TrainResult` (best val MAE, best epoch, history table). |
+| `train(model, data, config, trial=None)` | AdamW; loss on `mid_over_S`; val MAE after every epoch; early stopping that restores the best epoch's weights; lr halved on plateaus; gradient clipping. With an Optuna `trial`, reports val MAE each epoch and raises `TrialPruned` when Optuna stops it. Returns a `TrainResult` (best val MAE, best epoch, history table with `train_loss`, `train_rmse`, `val_mae`, `val_rmse`, `lr`, `seconds` per epoch). `train_rmse` comes from the MSE loss (NaN with Huber) and runs slightly high because it averages over the epoch with dropout on. |
 | `predict(model, ds)` | NumPy predictions in the order of `ds.rows`, for `nc.score()` / `nc.save_predictions()` |
 | `predict_ensemble(models, ds)` | Average prediction of several models (the seeds of a final fit) |
-| `compare(rows, preds)` | Several models' predictions (`{name: mid_over_S}`) on identical rows: `overall` (MAE × S, $ mean error / MAE / RMSE, within spread), `by_type` (calls / puts) and `by_dte` (0–14, 14–30, 30–60, 60–180 days) tables |
-| `fit_final(build_fn, data, config, seeds)` | Option A final fit: trains the chosen settings once per seed, prints the mean and spread of val MAE |
+| `compare(rows, preds)` | Several models' predictions (`{name: mid_over_S}`) on identical rows: `overall` (MAE × S, $ mean error / MAE / RMSE, within spread = bid ≤ price ≤ ask, within $1 of the mid), `by_type` (calls / puts) and `by_dte` (0–14, 14–30, 30–60, 60–180 days) tables |
+| `fit_final(build_fn, data, config, seeds)` | Option A final fit with several seeds: trains the chosen settings once per seed, prints the mean and spread of val MAE (not used while we stay on one seed) |
 | `save_run(name, model, data, config, result)` | Writes `runs/<name>/`: `model.pt`, `run.json` (settings, data settings, split dates, result), `history.csv`, both scalers |
 | `load_run(name, build_fn)` | Rebuilds the model with `build_fn(config)` and loads the weights |
 
@@ -208,7 +208,7 @@ data = sd.build_datasets(train, val, test, experiment='no_lag', window=60, chann
 
 1. **Build tensors and datasets** (`seq_data.py`). Build once per window length and reuse across trials.
 2. **Tune** with Optuna: 75 trials, train on 2016–2020, early stopping and selection on 2021. Bad trials are stopped early (pruning). Every trial is saved.
-3. **Final fit** with the best settings (Option A), several seeds.
+3. **Final fit** with the best settings (Option A), one seed (42).
 4. **Test once** on 2022–2023: `nc.score()`, `nc.save_predictions()`, compared on the same rows with the baselines (`nc.add_baselines()`) and Winston's MLP. Report overall, calls vs puts, and by days to expiry.
 
 ## Planned search spaces

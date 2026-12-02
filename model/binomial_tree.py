@@ -72,13 +72,14 @@ VOL_INPUTS = {
 }
 
 
-def evaluate(df, price_col='bin_price', title=None):
+def evaluate(df, price_col='bin_price', title=None, within_dollars=1.0):
     """
     Compare model prices to market quotes, split into calls, puts and all.
 
     Needs columns: price_col, 'mid', 'bid', 'ask', 'option_type'.
     Error is model - mid, so a positive mean error means the model overprices.
-    Rows with no model price are skipped. Returns the summary DataFrame and prints it.
+    within_spread: share with bid <= price <= ask. within_$1: share within
+    `within_dollars` of the mid. Rows with no model price are skipped. Returns the summary DataFrame and prints it.
     """
     df = df.dropna(subset=[price_col, 'mid', 'bid', 'ask'])
     groups = [
@@ -96,6 +97,7 @@ def evaluate(df, price_col='bin_price', title=None):
             'MAE': err.abs().mean(),
             'RMSE': np.sqrt((err ** 2).mean()),
             'within_spread': g[price_col].between(g['bid'], g['ask']).mean(),
+            f'within_${within_dollars:g}': (err.abs() <= within_dollars).mean(),
         }
 
     summary = pd.DataFrame(rows).T
@@ -107,6 +109,7 @@ def evaluate(df, price_col='bin_price', title=None):
         'MAE': '${:.3f}'.format,
         'RMSE': '${:.3f}'.format,
         'within_spread': '{:.1%}'.format,
+        f'within_${within_dollars:g}': '{:.1%}'.format,
     }))
     return summary
 
