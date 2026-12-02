@@ -124,9 +124,11 @@ Returns and the 52-week high must use split-adjusted prices (the CSV `Close`, no
 
 ### 6. Option-market information
 
+**Implemented:** `iv_lag1`, listed in `CANDIDATE_FEATURES`. It is the vendor `iv` of the same contract (`expire_date`, `strike`, `option_type`) on its previous `quote_date` in the data, built with `lag_by_contract()` like `mid_over_S_lag1`, so it is missing on the same rows (19.2%) and is just as often older than one trading day (see `mid_over_S_lag1` above). IVs of 0 or below would be treated as missing; the cleaned data currently has none. On average it is 2.9 vol points from the same-day `iv`. The binomial tree uses it as the volatility of its lag model (`python -m model.binomial_tree`). Being a lag, it belongs only in the lag experiment, not the main no-lag models.
+
 | Feature | Leakage-safe version | Why | Leakage |
 |---|---|---|---|
-| `iv_lag1` | Previous trading day's IV for the same contract | Market volatility expectation without using today's price | care: never use same-day `iv` |
+| `iv_lag1` | Same contract's IV on its previous quote date in the data (**implemented**, see above) | Market volatility expectation without using today's price | care: never use same-day `iv`; lag experiment only |
 | `atm_iv_lag1` | Previous day's ATM IV for the same expiry | Same as above, available for every strike | care: previous day only |
 | `iv_term_slope_lag1`, `iv_skew_lag1` | Previous day's ATM IV at long vs short expiries, and OTM put vs call IV | Shape of the market's volatility expectations | care: previous day only |
 | `log1p_volume`, `volume_missing` | `log(1 + volume)` and a flag for missing volume (6.8% of rows) | Trading activity in the contract | care: not a price, but only known at end of day |
@@ -147,13 +149,13 @@ TSLA pays no dividends, so there is no dividend feature. Add one (for example di
 
 The candidates with the best value for the effort:
 - `fwd_log_moneyness` and `vol_scaled_moneyness`: cheap to compute and standard in pricing
-- `iv_lag1` / `atm_iv_lag1`: the leakage-safe way to test research question 2
+- `atm_iv_lag1`: like `iv_lag1` (now built) but available for every strike; together they are the leakage-safe way to test research question 2
 - `spans_earnings`: earnings are a major driver of TSLA option prices
 
 ## Leakage rules
 
 - **No feature may use information from after `quote_date`.** For example, a centered rolling window or next-day prices.
-- **Be careful with `iv`.** The vendor's implied volatility is computed from the same option prices the models try to predict, so feeding it in directly can leak the answer. Research question 2 in the main README asks whether IV helps "without target leakage". Agree with the team how IV may be used (for example lagged by a day, or taken from a different contract) before adding it.
+- **Be careful with `iv`.** The vendor's implied volatility is computed from the same option prices the models try to predict, so feeding it in directly can leak the answer. Research question 2 in the main README asks whether IV helps "without target leakage". Current use: `iv_lag1` (the previous quote date's IV) is the lag model's input. Same-day `iv` appears only in `model/binomial_tree.py` as a diagnostic, to measure how much of each tree's error comes from its volatility input; it is never a model input or baseline. Agree with the team before using IV any other way (for example taken from a different contract on the same day).
 - **No quote fields from the same row as inputs.** `bid`, `ask`, `mid`, `last` and `relative_spread` all describe the price being predicted. `intrinsic` and `upper_bound` are fine as inputs because they depend only on `S` and `K`.
 - **Fitted transforms only on training dates** (see above).
 
@@ -169,6 +171,6 @@ The option data is not split-adjusted. TSLA split 5-for-1 on 2020-08-31 and 3-fo
 
 - Which features the first model version uses (planned and candidate features are both on the table).
 - Where to get outside data for candidates: VIX, TSLA earnings dates.
-- How to use `iv`, if at all.
-- Whether the lag experiment should keep only lags from the previous trading day (66.2% of non-missing lags).
+- Whether `iv_lag1` moves from `CANDIDATE_FEATURES` into `LAG_FEATURES` for the NN lag experiment (the binomial tree already uses it). Same-day `iv` stays a diagnostic only.
+- Whether the lag experiment should keep only lags from the previous trading day (66.2% of non-missing lags; applies to both `mid_over_S_lag1` and `iv_lag1`).
 - How to handle missing `volume` (6.8% of rows) if it becomes a feature.

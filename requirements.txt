@@ -5,6 +5,7 @@
 pandas>=2.0
 py7zr>=0.20       # reads the .7z archives in raw_zips/
 pyarrow>=14.0     # Parquet writer used by build_parquet.py (zstd compression)
+blackscholes      # BSM prices and Greeks in model/BSM.py
 
 # Optional: query the Parquet output (see build_parquet.py docstring)
 duckdb>=1.0
