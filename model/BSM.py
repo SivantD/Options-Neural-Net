@@ -53,21 +53,7 @@ def bsm_price(row):
         'bsm_lambda': option.lambda_greek() if price > 0 else float('nan'),
     })
 
-
-def main():
-    root = Path(__file__).resolve().parents[1]
-    df = pd.read_parquet(root / 'data' / 'cleaned' / 'tsla_clean.parquet')
-
-    # Each returned Series becomes one row of price and Greek columns.
-    results = df.apply(bsm_price, axis=1)
-    df[results.columns] = results
-    df['bsm_error'] = df['bsm_price'] - df['mid']
-
-    print(df[['quote_date', 'option_type', 'strike', 'dte', 'mid', 'bsm_price', 'bsm_error']].head(10))
-    print(df[['bsm_delta', 'bsm_gamma', 'bsm_vega', 'bsm_theta', 'bsm_rho', 'bsm_charm']].head(10))
-    print('MAE:', df['bsm_error'].abs().mean())
-    print('RMSE:', (df['bsm_error'] ** 2).mean() ** 0.5)
-
+def summary(df):
     # Compare calls and puts separately.
     """ the outcome of the model price spicious for now"""
     summary = {}
@@ -83,6 +69,11 @@ def main():
     print('\nCall and put comparison:')
     print(pd.DataFrame(summary).to_string())
 
+def main():
+    root = Path(__file__).resolve().parents[1]
+    df = pd.read_parquet(root / 'data' / 'cleaned' / 'tsla_clean.parquet')
+
+    
     return df
 
 if __name__ == "__main__":
