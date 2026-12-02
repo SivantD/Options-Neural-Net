@@ -259,6 +259,54 @@ def fit_final(build_fn, data, config, seeds=(0, 1, 2), verbose=False):
     return models, results
 
 
+## -- Comparing models ----------------------------------------------------------------
+DTE_BINS = (0, 14, 30, 60, 180)   # days to expiry buckets for compare()
+
+
+def compare(rows, preds, dte_bins=DTE_BINS):
+    """
+    Compare several models' predictions on the same rows.
+
+    rows:  DataFrame of option rows (e.g. ds.rows) with mid, bid, ask, mid_over_S,
+           underlying_last, option_type, dte.
+    preds: {name: predicted mid_over_S}, each aligned with rows. Rows where any
+           model has no prediction (NaN) are dropped for every model, so all models
+           are scored on identical rows.
+    Returns {'overall', 'by_type', 'by_dte'} DataFrames, one row per model:
+        overall: n, MAE of mid_over_S, mean error / MAE / RMSE in $, share inside bid-ask
+        by_type: MAE in $ for calls and puts
+        by_dte:  MAE in $ per days-to-expiry bucket
+    """
+    P = pd.DataFrame({name: np.asarray(p, dtype=float) for name, p in preds.items()}, index=rows.index)
+    keep = P.notna().all(axis=1)
+    rows, P = rows[keep], P[keep]
+    S, mid = rows['underlying_last'], rows['mid']
+    dte_bucket = pd.cut(rows['dte'], list(dte_bins))
+
+    overall, by_type, by_dte = {}, {}, {}
+    for name in P.columns:
+        price = P[name] * S
+        err = price - mid
+        overall[name] = {
+            'n': len(rows),
+            'MAE_over_S': (P[name] - rows['mid_over_S']).abs().mean(),
+            'mean_error_$': err.mean(),
+            'MAE_$': err.abs().mean(),
+            'RMSE_$': np.sqrt((err ** 2).mean()),
+            'within_spread': price.between(rows['bid'], rows['ask']).mean(),
+        }
+        by_type[name] = err.abs().groupby(rows['option_type']).mean()
+        by_dte[name] = err.abs().groupby(dte_bucket, observed=True).mean()
+
+    out = {
+        'overall': pd.DataFrame(overall).T.astype({'n': int}),
+        'by_type': pd.DataFrame(by_type).T.add_prefix('MAE_$_'),
+        'by_dte': pd.DataFrame(by_dte).T,
+    }
+    out['by_dte'].columns = [f'MAE_$ dte {c}' for c in out['by_dte'].columns]
+    return out
+
+
 ## -- Saving and loading --------------------------------------------------------------
 def save_run(name, model, data, config, result=None):
     """

@@ -13,7 +13,7 @@ This README is the working reference for the folder: what is built, what was dec
 | Encoders and output heads | `models.py` | ✅ CNN encoder + direct head done, tested (LSTM encoder, vol head planned) |
 | Optuna tuning | `tuning.py` | ✅ done, tested (CNN search space) |
 | Differentiable pricer for the vol head | `pricing_torch.py` | planned |
-| 1D-CNN notebook | `sivant_1d_cnn.ipynb` | ⏳ next |
+| 1D-CNN notebook | `sivant_1d_cnn.ipynb` | ✅ built, all cells tested with tiny settings; full tuning run not done yet |
 | LSTM/GRU notebook | `sivant_lstm.ipynb` | planned |
 | Vol-output notebook | `sivant_vol_output.ipynb` | planned |
 
@@ -112,6 +112,7 @@ Any `torch.nn.Module` with `forward(seq, static, pricer) -> (batch,)` predicted 
 | `train(model, data, config, trial=None)` | AdamW; loss on `mid_over_S`; val MAE after every epoch; early stopping that restores the best epoch's weights; lr halved on plateaus; gradient clipping. With an Optuna `trial`, reports val MAE each epoch and raises `TrialPruned` when Optuna stops it. Returns a `TrainResult` (best val MAE, best epoch, history table). |
 | `predict(model, ds)` | NumPy predictions in the order of `ds.rows`, for `nc.score()` / `nc.save_predictions()` |
 | `predict_ensemble(models, ds)` | Average prediction of several models (the seeds of a final fit) |
+| `compare(rows, preds)` | Several models' predictions (`{name: mid_over_S}`) on identical rows: `overall` (MAE × S, $ mean error / MAE / RMSE, within spread), `by_type` (calls / puts) and `by_dte` (0–14, 14–30, 30–60, 60–180 days) tables |
 | `fit_final(build_fn, data, config, seeds)` | Option A final fit: trains the chosen settings once per seed, prints the mean and spread of val MAE |
 | `save_run(name, model, data, config, result)` | Writes `runs/<name>/`: `model.pt`, `run.json` (settings, data settings, split dates, result), `history.csv`, both scalers |
 | `load_run(name, build_fn)` | Rebuilds the model with `build_fn(config)` and loads the weights |
