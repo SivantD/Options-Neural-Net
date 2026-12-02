@@ -48,6 +48,9 @@ CHANNELS = {
     'vol_chg': 'daily change in log share volume',
 }
 PRICER_COLS = ['underlying_last', 'strike', 'T', 'r', 'is_call']
+# Allowed base volatilities for the vol head (raw, unscaled). All leakage-safe: never
+# same-day 'iv', which is backed out of the target.
+BASE_VOLS = ('iv_lag1', 'hist_vol', 'hist_vol_20', 'hist_vol_60', 'hist_vol_120')
 # Longest window every quote date can have: data/TSLA_stock.csv starts 2015-09-01.
 # For longer windows, download earlier stock history (get_stock_div.py) first.
 MAX_WINDOW = 85
@@ -201,6 +204,7 @@ class SeqData:
     experiment: str
     window: int
     channels: list
+    base_vol: str = None
 
     def save_scalers(self, folder):
         folder = Path(folder)
@@ -209,7 +213,8 @@ class SeqData:
         self.seq_scaler.save(folder / 'seq_scaler.json')
 
 
-def build_datasets(train, val, test, experiment='no_lag', window=60, channels=('ret',), stock=None):
+def build_datasets(train, val, test, experiment='no_lag', window=60, channels=('ret',), stock=None,
+                   base_vol=None):
     """
     Build train / val / test OptionSeqDatasets from nc.split_data() output.
 
@@ -218,9 +223,15 @@ def build_datasets(train, val, test, experiment='no_lag', window=60, channels=('
                 At most MAX_WINDOW: the stock data starts 2015-09-01, 85 trading days
                 before the first quote date (2016-01-04).
     channels:   daily stock channels, keys of CHANNELS.
+    base_vol:   for the vol head: a column of BASE_VOLS (e.g. 'iv_lag1') whose raw value
+                is added as a 6th `pricer` column. The head scales it up or down. Rows
+                must have it (use an experiment that includes it).
     Both scalers are fitted on training data only.
     """
     channels = list(channels)
+    if base_vol is not None and base_vol not in BASE_VOLS:
+        raise ValueError(f'base_vol must be one of {BASE_VOLS} (never same-day iv), not {base_vol!r}')
+    pricer_cols = PRICER_COLS + ([base_vol] if base_vol else [])
     stock = load_stock() if stock is None else stock
     daily = daily_channels(stock, channels)
     dates, windows = build_windows(daily, window)
@@ -240,17 +251,20 @@ def build_datasets(train, val, test, experiment='no_lag', window=60, channels=('
             missing = rows.loc[day_pos.isna(), 'quote_date'].dt.date.unique()
             raise ValueError(f'{name}: {len(missing)} quote dates have no full {window}-day stock '
                              f'window, e.g. {missing[:3]}')
+        if base_vol and (rows[base_vol].isna().any() or (rows[base_vol] <= 0).any()):
+            raise ValueError(f'{name}: {base_vol} is missing or <= 0 on some rows; use an experiment '
+                             f'that includes it (e.g. experiment={base_vol!r})')
         datasets[name] = OptionSeqDataset(
             rows=rows,
             windows=windows,
             day_pos=day_pos.to_numpy(dtype=np.int64),
             static=static_scaler.transform(rows[features]).to_numpy(dtype=np.float32),
             target=rows[TARGET].to_numpy(dtype=np.float32),
-            pricer=rows[PRICER_COLS].to_numpy(dtype=np.float32),
+            pricer=rows[pricer_cols].to_numpy(dtype=np.float32),
         )
 
     return SeqData(**datasets, static_scaler=static_scaler, seq_scaler=seq_scaler,
-                   experiment=experiment, window=window, channels=channels)
+                   experiment=experiment, window=window, channels=channels, base_vol=base_vol)
 
 
 ## -- Checks ------------------------------------------------------------------------

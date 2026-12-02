@@ -130,7 +130,7 @@ def _val_metrics(model, dd):
 @dataclass
 class TrainResult:
     best_val_mae: float                 # MAE of mid_over_S at the best epoch
-    best_epoch: int                     # 1-based
+    best_epoch: int                     # 0 = the untrained model was best
     epochs_run: int
     stopped_early: bool
     seconds: float
@@ -151,7 +151,9 @@ def train(model, data, config=None, trial=None, verbose=True):
     trial:   an Optuna trial. If given, val MAE is reported after every epoch and
              the trial is stopped (optuna.TrialPruned) when Optuna judges it hopeless.
 
-    The model ends up with the weights of its best epoch (lowest val MAE).
+    The model ends up with the weights of its best epoch (lowest val MAE). The
+    untrained model is scored as epoch 0 and can be kept: for the vol head it is
+    the baseline (sigma = base vol), so training can't leave it worse than that.
     Seeds torch from config['seed'] for the batch order; seed before building the
     model (nc.set_seed) so its starting weights are repeatable too.
     """
@@ -168,9 +170,17 @@ def train(model, data, config=None, trial=None, verbose=True):
     loss_fn = make_loss(cfg)
     gen = torch.Generator().manual_seed(int(cfg['seed']))
 
-    best_mae, best_epoch, best_state = math.inf, 0, None
     history, bad_epochs, stopped_early = [], 0, False
     start = time.perf_counter()
+
+    # Epoch 0: score the untrained model, so it can be kept if training never beats it
+    val_mae, val_rmse = _val_metrics(model, val_dd)
+    best_mae, best_epoch, best_state = val_mae, 0, copy.deepcopy(model.state_dict())
+    history.append({'epoch': 0, 'train_loss': float('nan'), 'train_rmse': float('nan'),
+                    'val_mae': val_mae, 'val_rmse': val_rmse,
+                    'lr': optimizer.param_groups[0]['lr'], 'seconds': time.perf_counter() - start})
+    if verbose:
+        print(f'epoch   0  (untrained)          val MAE {val_mae:.5f}')
 
     for epoch in range(1, cfg['max_epochs'] + 1):
         t0 = time.perf_counter()
@@ -236,6 +246,18 @@ def predict(model, ds, device=None):
     """Predicted mid_over_S as a NumPy array, in the order of ds.rows."""
     device = get_device(device) if device else next(model.parameters()).device
     return _predict_device(model, _as_device_data(ds, device)).cpu().numpy()
+
+
+@torch.no_grad()
+def predict_sigma(model, ds, device=None, batch_size=8192):
+    """Volatility sigma a vol-head model uses for each row, as NumPy, in the order of ds.rows."""
+    if not hasattr(model, 'sigma'):
+        raise TypeError('model has no vol head (build it with head="vol")')
+    device = get_device(device) if device else next(model.parameters()).device
+    dd = _as_device_data(ds, device)
+    model.eval()
+    return torch.cat([model.sigma(seq, static, pricer)
+                      for seq, static, pricer, _ in dd.batches(batch_size)]).cpu().numpy()
 
 
 def predict_ensemble(models, ds, device=None):
@@ -328,6 +350,7 @@ def save_run(name, model, data, config, result=None):
     meta = {
         'config': full_config(config),
         'data': {'experiment': data.experiment, 'window': data.window, 'channels': data.channels,
+                 'base_vol': data.base_vol,
                  'train_end': str(nc.TRAIN_END.date()), 'val_end': str(nc.VAL_END.date())},
     }
     if result is not None:

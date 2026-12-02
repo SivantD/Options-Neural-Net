@@ -7,7 +7,11 @@ the encoder's summary with the static contract features):
     OptionNet(encoder, head).forward(seq, static, pricer) -> (batch,) mid_over_S
 
 Encoders: 'cnn' (CNNEncoder). Planned: 'lstm'.
-Heads:    'direct' (DirectHead). Planned: 'vol' (outputs sigma, priced by pricing_torch).
+Heads:    'direct' (DirectHead): predicts mid_over_S itself.
+          'vol' (VolHead): predicts a volatility sigma, which pricing_torch turns
+          into mid_over_S. With a base volatility (vol_base='iv_lag1'),
+          sigma = base x exp(correction) and the untrained model equals the
+          Black-Scholes price at the base volatility.
 
 build(config) turns a config dict into a fresh, untrained model; train_utils,
 tuning and load_run all use it as their build_fn. Only architecture lives here:
@@ -21,8 +25,12 @@ Usage:
 author: Sivant
 """
 
+import math
+
 import torch
 from torch import nn
+
+import pricing_torch as pt
 
 # Defaults for every architecture setting; a config only needs what it changes.
 MODEL_DEFAULTS = {
@@ -38,6 +46,13 @@ MODEL_DEFAULTS = {
     # Head
     'head_size': 32,         # units per hidden layer
     'head_layers': 1,        # hidden layers before the output
+    # Vol head
+    'vol_base': None,        # raw base vol in pricer column 6 (e.g. 'iv_lag1'); needs
+                             # sd.build_datasets(..., base_vol=...) with the same name
+    'vol_adj_max': 1.0,      # with a base: |log(sigma / base)| <= this (e^1: x0.37 to x2.7)
+    'sigma_init': 0.55,      # without a base: starting sigma (about TSLA's average)
+    'pricer': 'bs',          # 'bs' (Black-Scholes) or 'crr' (binomial tree), see pricing_torch
+    'crr_steps': 100,
 }
 
 ACTIVATIONS = {'gelu': nn.GELU, 'relu': nn.ReLU}
@@ -126,6 +141,48 @@ class DirectHead(nn.Module):
         return self.net(z).squeeze(1)
 
 
+class VolHead(nn.Module):
+    """
+    MLP on [encoder summary, static features] -> volatility sigma -> pricer -> mid_over_S.
+
+    With a base volatility (pricer column 6, e.g. iv_lag1):
+        sigma = base * exp(vol_adj_max * tanh(output))
+    The network learns a bounded correction to the base. Without a base:
+        sigma = softplus(output), starting at sigma_init.
+    The output layer starts at zero, so the untrained model prices every option at
+    the base volatility (or sigma_init): it starts from the baseline, not from noise.
+    """
+
+    def __init__(self, in_dim, head_size=32, head_layers=1, activation='gelu', dropout=0.1,
+                 use_base=True, vol_adj_max=1.0, sigma_init=0.55, pricer='bs', crr_steps=100):
+        super().__init__()
+        if pricer not in pt.PRICERS:
+            raise ValueError(f'pricer must be one of {pt.PRICERS}, not {pricer!r}')
+        layers, width = [], in_dim
+        for _ in range(head_layers):
+            layers += [nn.Linear(width, head_size), ACTIVATIONS[activation](), nn.Dropout(dropout)]
+            width = head_size
+        self.out = nn.Linear(width, 1)
+        nn.init.zeros_(self.out.weight)
+        # softplus(b) = sigma_init  <=>  b = log(exp(sigma_init) - 1)
+        nn.init.constant_(self.out.bias, 0.0 if use_base else math.log(math.expm1(sigma_init)))
+        self.net = nn.Sequential(*layers, self.out)
+        self.use_base, self.vol_adj_max = use_base, vol_adj_max
+        self.pricer, self.crr_steps = pricer, crr_steps
+
+    def sigma(self, z, pricer):
+        a = self.net(z).squeeze(1)
+        if self.use_base:
+            if pricer.shape[-1] < 6:
+                raise ValueError('vol_base is set but the batch has no base-vol column; build the '
+                                 'datasets with sd.build_datasets(..., base_vol=...)')
+            return pricer[:, 5] * torch.exp(self.vol_adj_max * torch.tanh(a))
+        return nn.functional.softplus(a)
+
+    def forward(self, z, pricer):
+        return pt.price_over_S(pricer, self.sigma(z, pricer), method=self.pricer, steps=self.crr_steps)
+
+
 ## -- Full model ------------------------------------------------------------------
 class OptionNet(nn.Module):
     """Encoder + head, with the forward(seq, static, pricer) interface train_utils expects."""
@@ -135,9 +192,21 @@ class OptionNet(nn.Module):
         self.encoder = encoder
         self.head = head
 
+    def _summary(self, seq, static):
+        return torch.cat([self.encoder(seq), static], dim=1)
+
     def forward(self, seq, static, pricer):
-        z = torch.cat([self.encoder(seq), static], dim=1)
-        return self.head(z, pricer)
+        return self.head(self._summary(seq, static), pricer)
+
+    @property
+    def has_vol_head(self):
+        return isinstance(self.head, VolHead)
+
+    def sigma(self, seq, static, pricer):
+        """Volatility the vol head uses for each row (vol head only)."""
+        if not self.has_vol_head:
+            raise TypeError('sigma() needs a vol head (head="vol")')
+        return self.head.sigma(self._summary(seq, static), pricer)
 
 
 def build(config):
@@ -158,12 +227,17 @@ def build(config):
     else:
         raise ValueError(f"unknown encoder {cfg['encoder']!r} (available: 'cnn')")
 
+    in_dim = encoder.out_dim + cfg['n_static']
     if cfg['head'] == 'direct':
-        head = DirectHead(encoder.out_dim + cfg['n_static'], head_size=cfg['head_size'],
-                          head_layers=cfg['head_layers'], activation=cfg['activation'],
-                          dropout=cfg['dropout'])
+        head = DirectHead(in_dim, head_size=cfg['head_size'], head_layers=cfg['head_layers'],
+                          activation=cfg['activation'], dropout=cfg['dropout'])
+    elif cfg['head'] == 'vol':
+        head = VolHead(in_dim, head_size=cfg['head_size'], head_layers=cfg['head_layers'],
+                       activation=cfg['activation'], dropout=cfg['dropout'],
+                       use_base=cfg['vol_base'] is not None, vol_adj_max=cfg['vol_adj_max'],
+                       sigma_init=cfg['sigma_init'], pricer=cfg['pricer'], crr_steps=cfg['crr_steps'])
     else:
-        raise ValueError(f"unknown head {cfg['head']!r} (available: 'direct')")
+        raise ValueError(f"unknown head {cfg['head']!r} (available: 'direct', 'vol')")
 
     return OptionNet(encoder, head)
 
