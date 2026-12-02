@@ -1,0 +1,160 @@
+# sivant_nn: sequence neural networks for option pricing
+
+This folder holds Sivant's neural networks. They estimate a TSLA option's market mid price (as `mid_over_S`) from the option's contract inputs **plus the recent history of the stock**, read as a sequence. Winston's MLP (`winston_nn/`) uses only table features; these models add a learned reading of past stock moves.
+
+This README is the working reference for the folder: what is built, what was decided and why, and what comes next. Update it as the code changes.
+
+## Status
+
+| Part | File | Status |
+|---|---|---|
+| Stock-history sequences and datasets | `seq_data.py` | ✅ done, tested |
+| Training loop, early stopping, save/load | `train_utils.py` | ⏳ next |
+| Encoders and output heads | `models.py` | planned |
+| Optuna tuning | `tuning.py` | planned |
+| Differentiable pricer for the vol head | `pricing_torch.py` | planned |
+| 1D-CNN notebook | `sivant_1d_cnn.ipynb` | started (empty) |
+| LSTM/GRU notebook | `sivant_lstm.ipynb` | planned |
+| Vol-output notebook | `sivant_vol_output.ipynb` | planned |
+
+## The three models
+
+All three share one design: an **encoder** reads the stock-history sequence and summarizes it, and a **head** combines that summary with the contract features to produce the output. Swapping encoders or heads changes only that part, so comparisons isolate one difference at a time.
+
+```
+ last `window` days of stock channels          contract features (nc.EXPERIMENTS)
+            │                                   (is_call, moneyness, T, r, hist_vol, ...)
+   encoder: 1D-CNN or LSTM/GRU                                │
+            │                                                 │
+     summary vector ────────────────┬─────────────────────────┘
+                                    │
+                    head: direct  → mid_over_S
+                          vol     → σ (softplus) → pricer(S, K, T, r, σ) → mid_over_S
+```
+
+| Model | Encoder | Head | Notebook |
+|---|---|---|---|
+| 1D-CNN | Dilated, causal Conv1D layers + global average pooling | direct | `sivant_1d_cnn.ipynb` (first) |
+| LSTM/GRU | Recurrent layers, last hidden state | direct | `sivant_lstm.ipynb` |
+| Vol-output | CNN or LSTM (whichever is better, or both) | vol | `sivant_vol_output.ipynb` |
+
+**Why sequences.** The binomial baselines showed that about 99% of the `hist_vol` tree's squared error comes from the volatility input. `hist_vol` is a fixed 60-day average; a sequence encoder can learn its own, more responsive reading of recent volatility.
+
+**Why a vol head.** Outputting σ and pricing it with a formula keeps every prediction a valid option price (within no-arbitrage bounds), makes the learned σ interpretable (plot it against `hist_vol`, `iv_lag1` and `iv`), and gives a clean comparison with the baseline "binomial tree + `hist_vol`": only σ changes. Its limit: it can only fix errors that come from volatility.
+
+## Decisions
+
+| Topic | Decision | Why |
+|---|---|---|
+| Framework | PyTorch | The vol head needs a pricer that gradients pass through; simplest in PyTorch |
+| Notebooks | One per model, start to finish | Three separate models; shared code lives in `.py` files here |
+| Data, split, features, scoring | From `common/nn_common.py` | Same rows, dates and metrics as Winston's MLP and the baselines |
+| Split | train 2016–2020, val 2021, test 2022–2023 | Set in `common/nn_common.py` (`TRAIN_END`, `VAL_END`) |
+| Tuning | Optuna, **75 trials per model** | Same budget for every model, so comparisons reflect architecture, not effort |
+| Tuning metric | Validation MAE of `mid_over_S` | Scale-free; dollar MAE is dominated by expensive 2021 options |
+| Final fit | **Option A**: retrain on 2016–2020, early stopping on 2021 | Every model (and the baselines) fitted on the same data |
+| Seeds | Final model trained with several seeds (3–5), averaged / spread reported | One seed can be lucky |
+| Window lengths to tune | **20, 40, 60, 85** trading days | 85 is the maximum (see below) |
+
+## Data: `seq_data.py`
+
+### Stock channels
+One number per trading day, from split-adjusted prices in `data/TSLA_stock.csv` (`load_stock()`). Choose with `channels=[...]`:
+
+| Channel | Definition |
+|---|---|
+| `ret` | Daily log return of the close |
+| `abs_ret` | Absolute daily log return |
+| `range` | `log(high / low)`, intraday range (volatility proxy) |
+| `vol_chg` | Daily change in log share volume |
+
+### Windows
+- Each window is the last `window` trading days **ending on the quote date** (inclusive), like the `rv_*` features. That day's close is `underlying_last`, so it is known when the option is quoted.
+- Stored **once per trading day** (2,037 days), not per option row; each row keeps the position of its day. All options quoted on a day share that day's window.
+- **Maximum window: 85 days** (`sd.MAX_WINDOW`). The stock data starts 2015-09-01, 85 trading days before the first quote date (2016-01-04). A longer window raises an error instead of silently dropping rows. For longer windows, download earlier history with `get_stock_div.py` first.
+
+### Scaling (training data only)
+- `SeqScaler`: per-channel mean/std over daily values up to `nc.TRAIN_END` (2015-09-02 to 2020-12-31).
+- `nc.Scaler`: table features, fitted on the training rows. `is_call` is not scaled.
+- Save both with the model: `data.save_scalers(folder)`.
+
+### Datasets and batches
+`build_datasets(train, val, test, experiment, window, channels)` returns a `SeqData` with `.train`, `.val`, `.test` (`OptionSeqDataset`) and both scalers. Each batch is a dict:
+
+| Key | Shape | Contents |
+|---|---|---|
+| `seq` | (batch, window, channels) | Scaled stock window |
+| `static` | (batch, n_features) | Scaled features of the experiment |
+| `target` | (batch,) | `mid_over_S` |
+| `pricer` | (batch, 5) | Raw `underlying_last`, `strike`, `T`, `r`, `is_call` (for the vol head) |
+
+`make_loader(ds, batch_size, shuffle, seed)` builds whole batches at once (a full training epoch of batches takes ~0.02 s). Without shuffling, batches follow `ds.rows`, so predictions line up with `nc.score(ds.rows, preds)` and `nc.save_predictions(...)`.
+
+| Split | Rows, no-lag | Distinct days | Rows, lag |
+|---|---|---|---|
+| train | 114,827 | 1,254 | 92,674 |
+| val | 36,086 | 252 | 29,664 |
+| test | 44,530 | 497 | 35,594 |
+
+### Checks
+`check_windows(df, window)` asserts that every quote date is a stock trading day, every quote date has a full window, and the raw `ret` windows reproduce the `rv_20d` feature (max gap 1.4e-07), which confirms each window ends on the right day.
+
+## Workflow in each notebook
+
+```python
+import sys; sys.path.insert(0, '..')
+from common import nn_common as nc
+import seq_data as sd
+
+nc.set_seed()
+df = nc.load_data()
+train, val, test = nc.split_data(df)
+data = sd.build_datasets(train, val, test, experiment='no_lag', window=60, channels=['ret'])
+```
+
+1. **Build tensors and datasets** (`seq_data.py`). Build once per window length and reuse across trials.
+2. **Tune** with Optuna: 75 trials, train on 2016–2020, early stopping and selection on 2021. Bad trials are stopped early (pruning). Every trial is saved.
+3. **Final fit** with the best settings (Option A), several seeds.
+4. **Test once** on 2022–2023: `nc.score()`, `nc.save_predictions()`, compared on the same rows with the baselines (`nc.add_baselines()`) and Winston's MLP. Report overall, calls vs puts, and by days to expiry.
+
+## Planned search spaces
+
+| Setting | Range | Models |
+|---|---|---|
+| Learning rate | 1e-4 to 3e-3, log scale | all |
+| Weight decay | 1e-6 to 1e-3, log scale | all |
+| Dropout | 0 to 0.3 | all |
+| Window length | 20, 40, 60, 85 | all |
+| Head size | 16, 32, 64 | all |
+| Batch size | 256, 512, 1024 | all |
+| Filters per layer | 8, 16, 32 | CNN |
+| Conv layers | 2 to 4 (dilation 1, 2, 4, 8) | CNN |
+| Kernel size | 3, 5 | CNN |
+| Hidden size | 8 to 64 | LSTM/GRU |
+| Recurrent layers | 1 to 2 | LSTM/GRU |
+| Cell type | GRU, LSTM | LSTM/GRU |
+| Minimum σ | to decide | vol head |
+
+## Rules
+
+- **The test set (2022–2023) is used once per model**, after tuning and the final fit are fixed. If something changes after seeing test results, say so in the write-up.
+- **Anything fitted uses training dates only**: both scalers, and nothing tuned on test.
+- **No same-day `iv` as an input** (it is backed out of the target). Same-day `iv` may be a training *label* for the vol head, never an input. `iv_lag1` is allowed in the lag experiment.
+- **Compare models on identical rows**: the same split and, for the lag experiment, only rows where the lag exists.
+- **Keep models small.** Every option on a day shares one stock window, so training has only ~1,254 distinct sequences, not 114,827. Overfitting is the main risk; dropout and weight decay are tuned for that reason.
+
+## Outputs
+
+| What | Where | In git? |
+|---|---|---|
+| Trained runs (weights, scalers, settings, training history) | `sivant_nn/runs/<name>/` | no (planned to be ignored) |
+| Optuna studies | `sivant_nn/runs/` (SQLite) | no |
+| Predictions | `data/predictions/<model>_<split>.parquet` via `nc.save_predictions()` | no (`data/` is ignored) |
+
+## Open items
+
+- Minimum σ (and its starting value, ~0.55) for the vol head.
+- Black-Scholes vs a PyTorch binomial tree inside the vol head: start with Black-Scholes; switch if put errors are clearly worse than call errors.
+- Loss: MSE vs Huber on `mid_over_S` (make it a setting and compare).
+- Which stock channels to use: start with `ret`, try adding `range`.
+- Add `sivant_nn/runs/` to `.gitignore` once runs are saved there.
