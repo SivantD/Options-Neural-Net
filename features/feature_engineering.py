@@ -28,7 +28,7 @@ LAG_FEATURES = ['mid_over_S_lag1']        # lag experiment only, not the main no
 # Built but not yet chosen for a model (candidate features in features/README.md)
 CANDIDATE_FEATURES = ['discount', 'fwd_log_moneyness', 'term_spread',
                       'ret_1d', 'ret_5d', 'ret_21d', 'rv_10d', 'rv_20d', 'vol_ratio',
-                      'vol_scaled_moneyness']
+                      'vol_scaled_moneyness', 'iv_lag1']
 
 # One option contract across quote dates
 CONTRACT_KEY = ['expire_date', 'strike', 'option_type']
@@ -79,6 +79,9 @@ def build_features(clean_df):
 
     # Lag experiment: same contract's target on its previous quote date in the data
     df['mid_over_S_lag1'] = lag_by_contract(df, TARGET)
+    # Same contract's IV on its previous quote date (iv <= 0 is a bad quote -> NaN).
+    # Never use same-day iv as an input: it is backed out of today's mid.
+    df['iv_lag1'] = lag_by_contract(df.assign(iv=df['iv'].where(df['iv'] > 0)), 'iv')
 
     return df
 

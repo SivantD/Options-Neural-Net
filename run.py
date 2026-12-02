@@ -2,6 +2,12 @@ from build_database.read_raw import save_parq, read_db
 from data_cleaning.data_cleaning import clean_options, save_clean_data
 from features.feature_engineering import build_features, TARGET, FEATURES
 from model.BSM import bsm_price, summary
+from model.binomial_tree import run_binomial
+
+# Binomial tree settings: N tree steps, and rows to price (None = all rows,
+# ~30 min for the three trees at N=500; set a number like 2000 for a quick check)
+BINOMIAL_STEPS = 500
+BINOMIAL_SAMPLE = None
 
 def main():
     save_parq()
@@ -29,7 +35,12 @@ def main():
     # summary 
     summary(clean_df)
 
-    # TODO: binomial pricing on feat_df (inputs: underlying_last, strike, T, r, hist_vol, is_call)
+    ## -- Binomial tree (model/binomial_tree.py) -----------------------------
+    # Three CRR trees that differ only in volatility (inputs: underlying_last, strike, T, r, is_call):
+    #   hist_vol -> no-lag model, iv_lag1 -> lag model,
+    #   iv (same day) -> diagnostic only, explains the other two trees' errors
+    bin_df = run_binomial(feat_df, N=BINOMIAL_STEPS, sample=BINOMIAL_SAMPLE)
+    print('bin_df: ', bin_df.shape)
 
 if __name__ == "__main__":
     main()
