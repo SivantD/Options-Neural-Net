@@ -9,12 +9,12 @@ if not os.path.exists(OUT):
     print("Directory created.")
 
 ## -- TSLA Stock Extraction ------------------------------------------------------------------
-## -- Uncommet when need to extract again --
-##
-# tsla = yf.download(tickers="TSLA", start="2015-09-01", end="2023-12-31", auto_adjust=True)
-# print(tsla.head())
-# print(tsla.tail())
-# tsla.to_csv(f'{OUT}/TSLA_stock.csv')    # save all the tsla data
+# -- Uncommet when need to extract again --
+#
+tsla = yf.download(tickers="TSLA", start="2015-09-01", end="2023-12-31", auto_adjust=True)
+print(tsla.head())
+print(tsla.tail())
+tsla.to_csv(f'{OUT}/TSLA_stock.csv')    # save all the tsla data
 
 # filter out the TSLA close and make the 60 day rolling volatility
 # The yfinance CSV has 3 header rows (Price / Ticker / Date): keep the first, skip the other two
