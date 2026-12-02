@@ -68,13 +68,3 @@ def summary(df):
 
     print('\nCall and put comparison:')
     print(pd.DataFrame(summary).to_string())
-
-def main():
-    root = Path(__file__).resolve().parents[1]
-    df = pd.read_parquet(root / 'data' / 'cleaned' / 'tsla_clean.parquet')
-
-    
-    return df
-
-if __name__ == "__main__":
-    main()
