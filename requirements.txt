@@ -7,6 +7,7 @@ py7zr>=0.20       # reads the .7z archives in raw_zips/
 pyarrow>=14.0     # Parquet writer used by build_parquet.py (zstd compression)
 blackscholes      # BSM prices and Greeks in model/BSM.py
 torch>=2.0        # neural networks (sivant_nn/, winston_nn/)
+tensorflow>=2.16  # neural networks; 2.16 is the first release supporting Python 3.12
 
 # Optional: query the Parquet output (see build_parquet.py docstring)
 duckdb>=1.0
