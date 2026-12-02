@@ -4,10 +4,11 @@ from features.feature_engineering import build_features, TARGET, FEATURES
 from model.BSM import bsm_price_civ, summary
 from model.binomial_tree import run_binomial
 
-# Binomial tree settings: N tree steps, and rows to price (None = all rows,
-# ~30 min for the three trees at N=500; set a number like 2000 for a quick check)
+# Binomial tree settings: N tree steps, rows to price (None = all rows; a number
+# like 2000 for a quick check) and processes (None = all CPU cores, 1 = no parallelism)
 BINOMIAL_STEPS = 500
 BINOMIAL_SAMPLE = None
+BINOMIAL_WORKERS = None
 
 def main():
     save_parq()
@@ -35,7 +36,7 @@ def main():
     # Three CRR trees that differ only in volatility (inputs: underlying_last, strike, T, r, is_call):
     #   hist_vol -> no-lag model, iv_lag1 -> lag model,
     #   iv (same day) -> diagnostic only, explains the other two trees' errors
-    bin_df = run_binomial(feat_df, N=BINOMIAL_STEPS, sample=BINOMIAL_SAMPLE)
+    bin_df = run_binomial(feat_df, N=BINOMIAL_STEPS, sample=BINOMIAL_SAMPLE, workers=BINOMIAL_WORKERS)
     print('bin_df: ', bin_df.shape)
 
 if __name__ == "__main__":

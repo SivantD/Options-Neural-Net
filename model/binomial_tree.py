@@ -16,14 +16,17 @@ Three trees, differing only in the volatility input (see VOL_INPUTS):
 
 Run on its own to check the pricer (from the repository root):
     python -m model.binomial_tree                    # random sample of 2000 rows
-    python -m model.binomial_tree --sample 0         # every row (slow, ~30 min at N=500)
+    python -m model.binomial_tree --sample 0         # every row
+    python -m model.binomial_tree --workers 1        # no parallel processes (for debugging)
     python -m model.binomial_tree --steps 200        # change the number of tree steps
 
 author: Sivant
 """
 
 import argparse
+import os
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -144,32 +147,94 @@ def explain_errors(df, vol_col):
     return out
 
 
-def price_df(df, vol_col='hist_vol', N=500, american=True):
+def price_batch(S, K, T, r, sigma, is_call, N=500, q=0.0, american=True):
+    """
+    Price many options at once with the same CRR tree as binomial_price().
+
+    All inputs are 1-D arrays of the same length (q may be a scalar). Every option
+    steps back through its tree together, so the Python loop runs N times per
+    batch instead of N times per option. Rows with sigma <= 0 or missing get NaN;
+    rows with T <= 0 get intrinsic value; rows whose risk-neutral probability
+    falls outside [0, 1] get NaN (binomial_price() raises an error instead).
+    """
+    S, K, T, r, sigma = (np.asarray(x, dtype=float) for x in (S, K, T, r, sigma))
+    q = np.broadcast_to(np.asarray(q, dtype=float), S.shape)
+    sign = np.where(np.asarray(is_call, dtype=bool), 1.0, -1.0)  # call: S - K, put: K - S
+    out = np.full(S.shape, np.nan)
+
+    expired = (T <= 0) & (sigma > 0)
+    out[expired] = np.maximum(sign[expired] * (S[expired] - K[expired]), 0.0)
+
+    live = (T > 0) & (sigma > 0)  # NaN sigma fails sigma > 0, so it stays NaN
+    if not live.any():
+        return out
+    s, k, sg, col = S[live], K[live], sign[live], live.nonzero()[0]
+
+    dt = T[live] / N
+    u = np.exp(sigma[live] * np.sqrt(dt))
+    d = 1.0 / u
+    p = (np.exp((r[live] - q[live]) * dt) - d) / (u - d)
+    disc = np.exp(-r[live] * dt)
+
+    # Column vectors so each option's parameters broadcast across its tree nodes
+    u, p, disc, k, sg = (x[:, None] for x in (u, p, disc, k, sg))
+    j = np.arange(N + 1)
+    St = s[:, None] * u**j * (1.0 / u)**(N - j)  # stock at expiry, j = up moves
+    V = np.maximum(sg * (St - k), 0.0)
+
+    for _ in range(N):
+        V = disc * (p * V[:, 1:] + (1.0 - p) * V[:, :-1])
+        if american:
+            St = St[:, :-1] * u  # node prices one step earlier: S u^j d^(i-j)
+            np.maximum(V, sg * (St - k), out=V)
+
+    prices = V[:, 0]
+    prices[(p[:, 0] < 0) | (p[:, 0] > 1)] = np.nan
+    out[col] = prices
+    return out
+
+
+def _price_chunk(args):
+    """Worker for price_df(): unpacks one chunk for price_batch() (must be top level to pickle)."""
+    arrays, N, american = args
+    return price_batch(*arrays, N=N, american=american)
+
+
+def price_df(df, vol_col='hist_vol', N=500, american=True, workers=None, chunk_size=2000):
     """
     Price every row with the binomial tree, using vol_col as sigma.
     Returns a Series named bin_<vol_col>; NaN where the volatility is missing or <= 0.
 
+    Rows are split into chunks of chunk_size and priced by price_batch() in
+    `workers` processes in parallel (None = all CPU cores, 1 = no extra processes).
     Needs columns: underlying_last, strike, T, r, is_call and vol_col
     (all added by clean_options() + build_features()).
     TSLA paid no dividends in the sample, so q = 0.
     """
-    prices = [
-        binomial_price(S, K, T, r, sigma, bool(c), N=N, american=american)
-        if sigma > 0 else np.nan  # NaN > 0 is False, so missing vols land here too
-        for S, K, T, r, sigma, c in zip(
-            df['underlying_last'], df['strike'], df['T'],
-            df['r'], df[vol_col], df['is_call'],
-        )
+    cols = ['underlying_last', 'strike', 'T', 'r', vol_col, 'is_call']
+    data = [df[c].to_numpy(dtype=float) for c in cols]
+    chunks = [
+        ([x[i:i + chunk_size] for x in data], N, american)
+        for i in range(0, len(df), chunk_size)
     ]
+
+    workers = min(workers or os.cpu_count() or 1, len(chunks))
+    if workers <= 1:
+        results = [_price_chunk(c) for c in chunks]
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_price_chunk, chunks))  # keeps chunk order
+
+    prices = np.concatenate(results) if results else np.array([])
     return pd.Series(prices, index=df.index, name=f'bin_{vol_col}')
 
 
-def run_binomial(feat_df, N=500, sample=None, seed=0):
+def run_binomial(feat_df, N=500, sample=None, seed=0, workers=None):
     """
     Price options with the three trees in VOL_INPUTS and print the results.
 
     feat_df: output of build_features(). sample: number of random rows to price
-    (None or 0 = all rows; a full run of all three trees takes ~30 min at N=500).
+    (None or 0 = all rows). workers: processes for price_df() (None = all CPU cores).
     Returns the priced rows with bin_hist_vol, bin_iv_lag1 and bin_iv columns added.
     """
     df = feat_df
@@ -180,7 +245,7 @@ def run_binomial(feat_df, N=500, sample=None, seed=0):
     for vol_col, role in VOL_INPUTS.items():
         print(f'Pricing {len(df):,} options with {vol_col} ({role}), N={N}...', end=' ', flush=True)
         start = time.perf_counter()
-        df[f'bin_{vol_col}'] = price_df(df, vol_col, N=N)
+        df[f'bin_{vol_col}'] = price_df(df, vol_col, N=N, workers=workers)
         missing = df[f'bin_{vol_col}'].isna().sum()
         print(f'{time.perf_counter() - start:.1f}s ({missing:,} rows without a usable {vol_col})')
 
@@ -209,13 +274,15 @@ def main():
     parser.add_argument('--sample', type=int, default=2000, help='rows to price (0 = all rows)')
     parser.add_argument('--steps', type=int, default=500, help='number of tree steps N')
     parser.add_argument('--seed', type=int, default=0, help='random seed for the sample')
+    parser.add_argument('--workers', type=int, default=None, help='processes to use (default: all CPU cores)')
     args = parser.parse_args()
 
     from features.feature_engineering import build_features
 
     root = Path(__file__).resolve().parents[1]
     clean_df = pd.read_parquet(root / 'data' / 'cleaned' / 'tsla_clean.parquet')
-    return run_binomial(build_features(clean_df), N=args.steps, sample=args.sample, seed=args.seed)
+    return run_binomial(build_features(clean_df), N=args.steps, sample=args.sample, seed=args.seed,
+                        workers=args.workers)
 
 
 if __name__ == '__main__':
