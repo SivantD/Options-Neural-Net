@@ -39,7 +39,8 @@ TRIAL_DEFAULTS = {
 
 
 ## -- Search spaces ------------------------------------------------------------------
-# Learning-rate ranges. A vol head built on iv_lag1 starts at an already good price and
+# Learning-rate ranges. A vol head built on a lagged IV (iv_lag1, atm_iv_lag1) starts at
+# an already good price and
 # only learns a small correction: at lr 1e-3 it overfits the training years' call/put
 # bias within one epoch, so it gets smaller steps. Everything else (direct head, vol head
 # without a base or with a historical-vol base) uses the normal range; with lr 1e-5 a
@@ -48,7 +49,8 @@ LR_RANGES = {'normal': (1e-4, 3e-3), 'small': (1e-5, 1e-3)}
 
 
 def lr_range_for(head, base_vol):
-    return LR_RANGES['small' if head == 'vol' and base_vol == 'iv_lag1' else 'normal']
+    lagged_iv = base_vol in ('iv_lag1', 'atm_iv_lag1')
+    return LR_RANGES['small' if head == 'vol' and lagged_iv else 'normal']
 
 
 def suggest_common(trial, head='direct', base_vol=None):

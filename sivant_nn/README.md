@@ -14,9 +14,10 @@ This README is the working reference for the folder: what is built, what was dec
 | Optuna tuning | `tuning.py` | ✅ done, tested (CNN search space) |
 | Differentiable pricer for the vol head | `pricing_torch.py` | ✅ done, tested |
 | 1D-CNN notebook, historical vol (`no_lag`) | `sivant_1d_cnn_hist_vol.ipynb` | ⏳ v2 re-tune set up (`cnn_no_lag_ret_v2`, current 9 features), not run yet. v1 (`cnn_no_lag_ret`) was tuned on the old 7 features |
-| 1D-CNN notebook, lagged IV (`iv_lag1`) | `sivant_1d_cnn_lag_iv.ipynb` | ✅ built, all cells tested with tiny settings; full tuning run not done yet |
+| 1D-CNN notebook, lagged IV (`iv_lag1` + `atm_iv_lag1`) | `sivant_1d_cnn_lag_iv.ipynb` | ✅ switched to experiment `iv_lag1_atm` (study `cnn_iv_lag1_atm_ret`); tested with tiny settings; needs a full tuning run. The earlier `iv_lag1`-only study and run are kept for comparison |
 | LSTM/GRU notebook | `sivant_lstm.ipynb` | planned |
 | Vol-output notebook, no lag | `sivant_vol_output_no_lag.ipynb` | ✅ built, all cells tested with tiny settings; full tuning run not done yet |
+| Vol-output notebook, lagged IV | `sivant_vol_output_lag.ipynb` | ✅ switched to experiment `iv_lag1_atm` with base `atm_iv_lag1` (study `cnn_iv_lag1_atm_ret_vol`); tested with tiny settings; needs a full tuning run. The earlier `iv_lag1`-based study and run are kept |
 
 ## The three models
 
@@ -50,7 +51,7 @@ All three share one design: an **encoder** reads the stock-history sequence and 
 | Framework | PyTorch | The vol head needs a pricer that gradients pass through; simplest in PyTorch |
 | Notebooks | One per model, start to finish | Three separate models; shared code lives in `.py` files here |
 | Data, split, features, scoring | From `common/nn_common.py` | Same rows, dates and metrics as Winston's MLP and the baselines |
-| Experiments | `no_lag` (shared `FEATURES`), `iv_lag1` (`FEATURES` + `iv_lag1`, rows where it exists; same definition as Winston's lagged-IV MLP), `lag` (`FEATURES` + `mid_over_S_lag1`, not used yet) | `iv_lag1` gives the market's own recent volatility estimate without leaking today's price |
+| Experiments | `no_lag` (shared `FEATURES`), `iv_lag1` (`FEATURES` + `iv_lag1`, rows where it exists; same definition as Winston's lagged-IV MLP), **`iv_lag1_atm`** (`FEATURES` + `iv_lag1` + `atm_iv_lag1`, same rows as `iv_lag1`; used by both lagged-IV notebooks), `atm_iv_lag1` (`FEATURES` + `atm_iv_lag1`, all rows; not used yet), `lag` (`FEATURES` + `mid_over_S_lag1`, not used yet) | `iv_lag1` gives the market's own recent volatility estimate without leaking today's price |
 | Split | train 2016–2020, val 2021, test 2022–2023 | Set in `common/nn_common.py` (`TRAIN_END`, `VAL_END`) |
 | Tuning | Optuna, **75 trials per model** | Same budget for every model, so comparisons reflect architecture, not effort |
 | Tuning metric | Validation MAE of `mid_over_S` | Scale-free; dollar MAE is dominated by expensive 2021 options |
@@ -192,7 +193,7 @@ Each trial: Optuna suggests settings → `models.build()` → `train_utils.train
 | `trials_table(study)` | One row per trial, best first: val MAE, state, settings, seconds, epochs, parameter count |
 | `load_study(name)` | Reloads a saved study |
 | `SEARCH_SPACES` | `'cnn'` → `suggest_cnn` (the LSTM search space will be added here) |
-| `tune(..., base_vol='iv_lag1', base_config={'head': 'vol'})` | Vol-head study, named `<model>_<experiment>_<channels>_vol` (e.g. `cnn_iv_lag1_ret_vol`). Learning rate: 1e-5 to 1e-3 for a vol head on `iv_lag1`, otherwise the normal 1e-4 to 3e-3 (`lr_range_for()`; a `hist_vol`-based vol head barely moves at 1e-5). `vol_adj_max` ∈ {0.25, 0.5, 1.0} is tuned only when there is a base vol. |
+| `tune(..., base_vol='iv_lag1', base_config={'head': 'vol'})` | Vol-head study, named `<model>_<experiment>_<channels>_vol` (e.g. `cnn_iv_lag1_ret_vol`). Learning rate: 1e-5 to 1e-3 for a vol head on a lagged IV (`iv_lag1`, `atm_iv_lag1`), otherwise the normal 1e-4 to 3e-3 (`lr_range_for()`; a `hist_vol`-based vol head barely moves at 1e-5). `vol_adj_max` ∈ {0.25, 0.5, 1.0} is tuned only when there is a base vol. |
 
 **Setup:**
 - **Sampler:** TPE (Optuna's default; picks new settings based on earlier trials), seeded with `seed + trials so far`. A fresh study is repeatable, and a resumed one draws new settings. (Without the offset, a resumed study repeated its first trials' settings exactly; caught in testing.)
@@ -247,6 +248,26 @@ Option pricers in PyTorch, so the vol head's pricing error can be backpropagated
 ### No-lag vol head (`sivant_vol_output_no_lag.ipynb`)
 
 Quick tests (40-day window, untuned, val MAE × S): Black-Scholes at `hist_vol` (= untrained model with base `hist_vol`) 0.01348; vol head on base `hist_vol` 0.0076 (lr 1e-3 or 1e-4; at 1e-5 it doesn't move); **vol head with no base (σ learned from scratch, starting at 0.55) 0.0069**. The notebook therefore uses `BASE_VOL = None`. (`hist_vol` and `hist_vol_60` are the same column.)
+
+### Lagged-IV vol head (`sivant_vol_output_lag.ipynb`)
+
+Experiment `'iv_lag1'`, `BASE_VOL = 'iv_lag1'`: σ = `iv_lag1` × e^(correction), starting exactly at Black-Scholes at `iv_lag1`. Quick tests (40-day window, untuned, val MAE × S): **base `iv_lag1` 0.00314** (lr 5e-5 or 1e-4, cap 0.25 or 1.0) vs **no base 0.0042** (lr 1e-3 / 1e-4), so, unlike no-lag, starting from the base wins. Study `cnn_iv_lag1_ret_vol`; validation compares with BS at `iv_lag1` (the untrained model), the `iv_lag1` tree, the direct lagged-IV CNN and the `hist_vol` tree. The σ section plots the network's adjustment (σ − `iv_lag1`) against the actual IV move (`iv` − `iv_lag1`, diagnostic).
+
+### Adding `atm_iv_lag1` (lagged-IV notebooks)
+
+Why: on days with big stock moves, the strikes near the money are new, so their `iv_lag1` is missing or weeks old and misses volatility shocks (8–9 March 2021: none of 9 March's options had an 8 March quote). `atm_iv_lag1` (see `features/README.md`) is always one day old. Quick tests on the `iv_lag1` rows (40-day window, untuned, val MAE × S):
+
+| | val MAE × S |
+|---|---|
+| BS / tree at `iv_lag1` | 0.00317 |
+| BS / tree at `atm_iv_lag1` | **0.00275** |
+| Direct CNN, `iv_lag1` | 0.00427 |
+| Direct CNN, `iv_lag1` + `atm_iv_lag1` | 0.00321 |
+| Direct CNN, `atm_iv_lag1` only (all rows) | 0.00335 |
+| Vol head, base `iv_lag1` (+ `atm_iv_lag1` input) | 0.00313 |
+| Vol head, base `atm_iv_lag1` (+ `iv_lag1` input) | 0.00275 (epoch 0 kept) |
+
+So both lagged-IV notebooks now use experiment `iv_lag1_atm` (same rows as before), and the vol head starts from `atm_iv_lag1`. The `atm_iv_lag1` tree is the new baseline to beat. Note: the `atm_iv_lag1` tree has lower MAE and RMSE than the `iv_lag1` tree, but a slightly lower within-$1 share (35.7% vs 37.5% on val), since `iv_lag1` is exact for contracts whose IV didn't move and carries the strike's smile.
 
 ## Workflow in each notebook
 

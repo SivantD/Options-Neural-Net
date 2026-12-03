@@ -127,10 +127,12 @@ Returns and the 52-week high must use split-adjusted prices (the CSV `Close`, no
 
 **Implemented:** `iv_lag1`, listed in `CANDIDATE_FEATURES`. It is the vendor `iv` of the same contract (`expire_date`, `strike`, `option_type`) on its previous `quote_date` in the data, built with `lag_by_contract()` like `mid_over_S_lag1`, so it is missing on the same rows (19.2%) and is just as often older than one trading day (see `mid_over_S_lag1` above). IVs of 0 or below would be treated as missing; the cleaned data currently has none. On average it is 2.9 vol points from the same-day `iv`. The binomial tree uses it as the volatility of its lag model (`python -m model.binomial_tree`). Being a lag, it belongs only in the lag experiment, not the main no-lag models.
 
+**Implemented:** `atm_iv_lag1`, listed in `CANDIDATE_FEATURES` and used by the `atm_iv_lag1` and `iv_lag1_atm` experiments (`common/nn_common.py`). For an option quoted on day *t* with expiry *E*, it is the **at-the-money IV of expiry *E* on the previous quote date in the data** (normally the previous trading day). Built by `atm_iv_lag1()` from `atm_iv_curve()`: per strike, the call and put IVs are averaged; the ATM IV is interpolated linearly in log(K/S) to K = S (flat beyond the quoted strikes). If expiry *E* wasn't quoted on the previous date (2.3% of date/expiry pairs, e.g. newly listed expiries), the previous date's ATM IVs are interpolated in days to expiry. Missing only on the first quote date. **No leakage:** only the previous date's quotes are used; a test confirms that changing a day's own `iv` values leaves that day's `atm_iv_lag1` unchanged. Unlike `iv_lag1` it is always one day old and exists for strikes that are new today (after a big stock move, `iv_lag1` can be weeks old, e.g. 9 March 2021). On average it is 2.7 vol points from same-day `iv` (2.4 on rows that also have `iv_lag1`, where `iv_lag1` is 2.9). Black-Scholes / tree at `atm_iv_lag1`: val 2021 MAE × S 0.00275 vs 0.00317 at `iv_lag1` (same rows); `nc.add_baselines()` adds the tree as `bin_atm_iv_lag1`.
+
 | Feature | Leakage-safe version | Why | Leakage |
 |---|---|---|---|
 | `iv_lag1` | Same contract's IV on its previous quote date in the data (**implemented**, see above) | Market volatility expectation without using today's price | care: never use same-day `iv`; lag experiment only |
-| `atm_iv_lag1` | Previous day's ATM IV for the same expiry | Same as above, available for every strike | care: previous day only |
+| `atm_iv_lag1` | Previous day's ATM IV for the same expiry (**implemented**, see above) | Same as above, available for every strike and always one day old | care: previous day only |
 | `iv_term_slope_lag1`, `iv_skew_lag1` | Previous day's ATM IV at long vs short expiries, and OTM put vs call IV | Shape of the market's volatility expectations | care: previous day only |
 | `log1p_volume`, `volume_missing` | `log(1 + volume)` and a flag for missing volume (6.8% of rows) | Trading activity in the contract | care: not a price, but only known at end of day |
 
@@ -150,7 +152,7 @@ TSLA pays no dividends, so there is no dividend feature. Add one (for example di
 
 The candidates with the best value for the effort:
 - `fwd_log_moneyness` and `vol_scaled_moneyness`: cheap to compute and standard in pricing
-- `atm_iv_lag1`: like `iv_lag1` (now built) but available for every strike; together they are the leakage-safe way to test research question 2
+- `atm_iv_lag1`: now built (see above); together with `iv_lag1` it is the leakage-safe way to test research question 2
 - `spans_earnings`: earnings are a major driver of TSLA option prices
 
 ## Leakage rules

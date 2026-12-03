@@ -28,7 +28,7 @@ LAG_FEATURES = ['mid_over_S_lag1']        # lag experiment only, not the main no
 # Built but not yet chosen for a model (candidate features in features/README.md)
 CANDIDATE_FEATURES = ['discount', 'fwd_log_moneyness', 'term_spread',
                       'ret_1d', 'ret_5d', 'ret_21d', 'rv_10d', 'rv_20d', 'vol_ratio',
-                      'vol_scaled_moneyness', 'iv_lag1']
+                      'vol_scaled_moneyness', 'iv_lag1', 'atm_iv_lag1']
 
 # One option contract across quote dates
 CONTRACT_KEY = ['expire_date', 'strike', 'option_type']
@@ -86,6 +86,9 @@ def build_features(clean_df):
     # Same contract's IV on its previous quote date (iv <= 0 is a bad quote -> NaN).
     # Never use same-day iv as an input: it is backed out of today's mid.
     df['iv_lag1'] = lag_by_contract(df.assign(iv=df['iv'].where(df['iv'] > 0)), 'iv')
+    # At-the-money IV of the same expiry on the previous quote date: always one day old,
+    # and exists for strikes that are new today (see atm_iv_lag1()).
+    df['atm_iv_lag1'] = atm_iv_lag1(df)
 
     return df
 
@@ -163,6 +166,56 @@ def lag_by_contract(df, col):
     lagged = ordered.groupby(CONTRACT_KEY, sort=False)[col].shift(1).to_numpy()
     out = np.empty(len(df))
     out[order] = lagged
+    return out
+
+def atm_iv_curve(df):
+    """At-the-money IV per (quote_date, expire_date), from that day's quotes only.
+
+    Per strike, the call and put IVs are averaged (iv <= 0 is a bad quote and skipped);
+    the ATM IV is then interpolated linearly in log(K/S) to K = S. If the strikes don't
+    bracket S, the nearest strike's IV is used. Returns quote_date, expire_date, dte, atm_iv.
+    """
+    q = df.loc[df['iv'] > 0, ['quote_date', 'expire_date', 'strike', 'underlying_last', 'dte', 'iv']]
+    q = (q.groupby(['quote_date', 'expire_date', 'strike'], as_index=False)
+          .agg(iv=('iv', 'mean'), S=('underlying_last', 'first'), dte=('dte', 'first')))
+    q['x'] = np.log(q['strike'] / q['S'])
+    q = q.sort_values(['quote_date', 'expire_date', 'x'])
+
+    def atm(g):
+        return np.interp(0.0, g['x'].to_numpy(), g['iv'].to_numpy())   # flat beyond the strikes
+
+    keys = ['quote_date', 'expire_date']
+    curve = q.groupby(keys).apply(atm, include_groups=False).rename('atm_iv').reset_index()
+    return curve.merge(q.groupby(keys, as_index=False)['dte'].first(), on=keys)
+
+
+def atm_iv_lag1(df):
+    """At-the-money IV of the option's expiry on the previous quote date in df.
+
+    No leakage: only the previous date's quotes are used, never today's. The previous
+    date is the last earlier quote_date in the data (normally the previous trading day).
+    If the expiry wasn't quoted that day (e.g. a newly listed expiry), the previous day's
+    ATM IVs are interpolated linearly in days to expiry (flat beyond the listed expiries).
+    NaN only on the first quote date.
+    """
+    curve = atm_iv_curve(df)
+    dates = np.sort(df['quote_date'].unique())
+    prev_of = dict(zip(dates[1:], dates[:-1]))
+    by_date = {d: g.sort_values('dte') for d, g in curve.groupby('quote_date')}
+
+    out = np.full(len(df), np.nan)
+    qd = df['quote_date'].to_numpy()
+    for d, idx in pd.Series(np.arange(len(df))).groupby(qd):
+        prev = prev_of.get(d)
+        if prev is None or prev not in by_date:
+            continue
+        c = by_date[prev]
+        exp = df['expire_date'].to_numpy()[idx.to_numpy()]
+        exact = dict(zip(c['expire_date'], c['atm_iv']))
+        # days to expiry as seen on the previous date, for expiries not quoted that day
+        dte_prev = (pd.to_datetime(exp) - pd.Timestamp(prev)).days.to_numpy()
+        interp = np.interp(dte_prev, c['dte'].to_numpy(), c['atm_iv'].to_numpy())
+        out[idx.to_numpy()] = [exact.get(e, v) for e, v in zip(exp, interp)]
     return out
 
 ## -- Check outputs ----------------------------------------------------------

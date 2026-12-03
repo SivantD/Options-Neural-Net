@@ -50,7 +50,7 @@ CHANNELS = {
 PRICER_COLS = ['underlying_last', 'strike', 'T', 'r', 'is_call']
 # Allowed base volatilities for the vol head (raw, unscaled). All leakage-safe: never
 # same-day 'iv', which is backed out of the target.
-BASE_VOLS = ('iv_lag1', 'hist_vol', 'hist_vol_20', 'hist_vol_60', 'hist_vol_120')
+BASE_VOLS = ('iv_lag1', 'atm_iv_lag1', 'hist_vol', 'hist_vol_20', 'hist_vol_60', 'hist_vol_120')
 # Longest window every quote date can have: data/TSLA_stock.csv starts 2015-09-01.
 # For longer windows, download earlier stock history (get_stock_div.py) first.
 MAX_WINDOW = 85

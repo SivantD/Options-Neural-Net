@@ -63,6 +63,12 @@ EXPERIMENTS = {
     'no_lag': FEATURES,
     'lag': FEATURES + LAG_FEATURES,
     'iv_lag1': FEATURES + ['iv_lag1'],
+    # Previous day's at-the-money IV of the same expiry: every row has it (except the
+    # first date), and it is always one day old (iv_lag1 can be weeks old after a big move)
+    'atm_iv_lag1': FEATURES + ['atm_iv_lag1'],
+    # Both: the expiry's fresh vol level plus the contract's own (possibly stale) IV.
+    # Same rows as 'iv_lag1'.
+    'iv_lag1_atm': FEATURES + ['iv_lag1', 'atm_iv_lag1'],
 }
 
 
@@ -171,13 +177,14 @@ def add_baselines(df, workers=None, N=500):
     Add baseline prices to df's rows (returns a copy):
         bin_hist_vol  binomial tree with hist_vol  (no-lag baseline)
         bin_iv_lag1   binomial tree with iv_lag1   (lag baseline)
+        bin_atm_iv_lag1  binomial tree with atm_iv_lag1 (previous day's ATM IV of the expiry)
         persistence   mid_over_S_lag1 × today's S  (lag baseline: yesterday's price)
     Score them with score(df, df[col] / df['underlying_last'], ...) or evaluate().
     Same-day iv is not included: it is a diagnostic, not a baseline.
     """
     from model.binomial_tree import price_df
     df = df.copy()
-    for vol_col in ('hist_vol', 'iv_lag1'):
+    for vol_col in ('hist_vol', 'iv_lag1', 'atm_iv_lag1'):
         df[f'bin_{vol_col}'] = price_df(df, vol_col, N=N, workers=workers)
     df['persistence'] = df['mid_over_S_lag1'] * df['underlying_last']
     return df
