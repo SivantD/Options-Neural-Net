@@ -18,6 +18,7 @@ This README is the working reference for the folder: what is built, what was dec
 | LSTM/GRU notebook | `sivant_lstm.ipynb` | planned |
 | Vol-output notebook, no lag | `sivant_vol_output_no_lag.ipynb` | ✅ built, all cells tested with tiny settings; full tuning run not done yet |
 | Vol-output notebook, lagged IV | `sivant_vol_output_lag.ipynb` | ✅ switched to experiment `iv_lag1_atm` with base `atm_iv_lag1` (study `cnn_iv_lag1_atm_ret_vol`); tested with tiny settings; needs a full tuning run. The earlier `iv_lag1`-based study and run are kept |
+| Comparison notebook | `sivant_comparison.ipynb` | ✅ run: all models and tree baselines on the same rows (val and test); tables (CSV) and charts (PNG) saved to `results/` (git-ignored; tree baselines cached there too) |
 
 ## The three models
 

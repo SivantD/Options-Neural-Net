@@ -11,3 +11,6 @@ baseline models/results/
 
 # Saved model runs and Optuna studies (sivant_nn/train_utils.py)
 sivant_nn/runs/
+
+# Comparison charts and tables (sivant_nn/sivant_comparison.ipynb)
+sivant_nn/results/
